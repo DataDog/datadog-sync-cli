@@ -283,6 +283,7 @@ _ID_FILE_STATE_LOAD_SUPPORTED_TYPES = frozenset(
         "host_tags",
         "metrics_metadata",
         "dashboards",
+        "users",
     }
 )
 """Resource types eligible for --id-file on the sync command with --minimize-reads.
@@ -304,6 +305,9 @@ key is derivable from the ID (matches storage.get_single's key construction).
   State.get_by_ids constructs the correct key. Added alongside the import
   allowlist entry so the union (_ID_FILE_SUPPORTED_TYPES) accepts dashboards
   on both paths by design rather than incidentally via the import set.
+- users: state files are keyed by source user ID on both origins
+  (users.<id>.json). Scope state only; keep selection filters and lazy role
+  dependency loading unchanged. This does not enable ID-targeted import.
 
 Do NOT widen by config — code-level allowlist forces explicit review.
 """
