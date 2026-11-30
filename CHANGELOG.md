@@ -1,5 +1,13 @@
 # Changelog
 
+## 7.0.3 / 2026-11-30
+
+### Fixed
+* Support batch-scoped users sync state by @nathantournant in https://github.com/DataDog/datadog-sync-cli/pull/754
+
+
+**Full Changelog**: https://github.com/DataDog/datadog-sync-cli/compare/7.0.2...7.0.3
+
 ## 7.0.2 / 2026-11-13
 
 ### Fixed
