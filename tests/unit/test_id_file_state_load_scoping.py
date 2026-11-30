@@ -9,16 +9,18 @@ When --filter cannot produce exact IDs for a resource type (i.e. its state key
 is not surfaced in the stored body — see extract_exact_id_filters fallback),
 --id-file may supply those IDs directly. Verified here:
 
-- host_tags and metrics_metadata are in _ID_FILE_SUPPORTED_TYPES (state-load
-  scoping shape).
+- host_tags, metrics_metadata and users support state-load scoping only.
 - id_payload scoped to --resources feeds _state_exact_ids when the filter
   path returns None.
 - id_payload types outside --resources do not widen the load.
 - id_payload has no effect when --minimize-reads is not set.
 """
 
+import asyncio
+from copy import deepcopy
 import json
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
@@ -141,13 +143,7 @@ class TestParseIdFileAcceptsNewTypes:
             _parse_id_file(str(payload_path), logging.getLogger("test"))
 
 
-# ─── id_payload → _state_exact_ids fallback derivation ───────────────────────
-#
-# The derivation lives inline in build_config (configuration.py). Testing it
-# directly requires a broader Configuration harness; the team_memberships
-# id-file tests cover the harness-level equivalent for the import command.
-# The tests here pin the CONTRACT so a regression in the derivation logic
-# surfaces via the shape of the allowlists and the help-text update.
+# ─── Help text and runtime state-load scoping ────────────────────────────────
 
 
 class TestOptionsHelpText:
@@ -165,8 +161,242 @@ class TestOptionsHelpText:
         source = inspect.getsource(options_module)
         # Locate the --id-file help block by anchoring on its decl line.
         idx = source.find('"--id-file"')
-        assert idx >= 0, '--id-file option missing from options.py'
+        assert idx >= 0, "--id-file option missing from options.py"
         # Grab enough context to cover the help= argument.
         window = source[idx : idx + 1000]
         assert "sync command" in window.lower(), "help text must mention sync command"
         assert "--minimize-reads" in window, "help text must mention --minimize-reads gating"
+
+
+def _users_config(tmp_path, **kwargs):
+    from datadog_sync.constants import Command
+    from datadog_sync.utils.configuration import build_config
+
+    return build_config(
+        Command.SYNC,
+        resources="users",
+        resource_per_file=True,
+        source_resources_path=str(tmp_path / "source"),
+        destination_resources_path=str(tmp_path / "destination"),
+        filter_operator="AND",
+        cleanup=kwargs.pop("cleanup", "false"),
+        **kwargs,
+    )
+
+
+def test_users_id_file_is_state_only(tmp_path):
+    from datadog_sync.utils.configuration import (
+        _ID_FILE_IMPORT_SUPPORTED_TYPES,
+        _ID_FILE_STATE_LOAD_SUPPORTED_TYPES,
+    )
+    from datadog_sync.utils.resources_handler import ResourcesHandler
+
+    assert "users" in _ID_FILE_STATE_LOAD_SUPPORTED_TYPES
+    assert "users" not in _ID_FILE_IMPORT_SUPPORTED_TYPES
+    cfg = _users_config(tmp_path, id_file=str(_write_payload(tmp_path, {"users": ["user-1"]})))
+    users = cfg.resources["users"]
+    users.get_resources = AsyncMock(return_value=[])
+    users.get_resources_by_ids = AsyncMock(side_effect=AssertionError("not an ID-targeted import type"))
+    handler = ResourcesHandler(cfg)
+    handler.worker = Mock()
+    asyncio.run(handler._import_get_resources_cb("users", {}))
+    users.get_resources.assert_awaited_once_with(cfg.source_client)
+    users.get_resources_by_ids.assert_not_awaited()
+
+
+@pytest.mark.parametrize("cleanup", ["true", "force"])
+def test_users_id_targeted_cleanup_rejected(tmp_path, cleanup):
+    import click
+
+    with pytest.raises(click.UsageError, match="cannot be combined with --cleanup"):
+        _users_config(
+            tmp_path,
+            minimize_reads=True,
+            id_file=str(_write_payload(tmp_path, {"users": ["user-1"]})),
+            cleanup=cleanup,
+        )
+
+
+def test_users_id_file_requires_minimize_reads_and_cleanup_keeps_full_type(tmp_path):
+    from datadog_sync.constants import Origin
+    from datadog_sync.utils.storage._base_storage import StorageData
+    from datadog_sync.utils.storage.local_file import LocalFile
+
+    data = StorageData()
+    data.source["users"] = {"user-1": {"id": "user-1"}, "other": {"id": "other"}}
+    LocalFile(str(tmp_path / "source"), str(tmp_path / "destination"), resource_per_file=True).put(Origin.ALL, data)
+    cfg = _users_config(tmp_path, id_file=str(_write_payload(tmp_path, {"users": ["user-1"]})))
+    assert cfg.state._exact_ids is None
+    assert set(cfg.state.source["users"]) == {"user-1", "other"}
+    cleanup_cfg = _users_config(tmp_path, minimize_reads=True, cleanup="force")
+    assert cleanup_cfg.state._exact_ids is None
+    assert cleanup_cfg.state._resource_types == ["users"]
+    assert cleanup_cfg.state.source["users"] == cfg.state.source["users"]
+
+
+def _batch_user(index, *, destination=False):
+    handle = f"fixture-{index}@example.invalid"
+    return {
+        "id": f"destination-{index}" if destination else f"user-{index}",
+        "type": "users",
+        "attributes": {
+            "handle": handle,
+            "email": handle,
+            "name": "Before" if destination and index != 5 else "After",
+            "disabled": False,
+            "status": "Inactive" if index == 3 else "Active",
+        },
+        "relationships": {
+            "roles": {"data": [{"id": "destination-role" if destination else "batch-role", "type": "roles"}]}
+        },
+    }
+
+
+def test_users_batch_cli_state_and_apply_parity(tmp_path, monkeypatch):
+    """Run real sync/filter/dependency/apply/storage paths; only API transport is fake."""
+    from click.testing import CliRunner
+
+    from datadog_sync.cli import cli
+    from datadog_sync.constants import Origin
+    from datadog_sync.utils.custom_client import CustomClient
+    from datadog_sync.utils.state import State
+    from datadog_sync.utils.storage._base_storage import StorageData
+    from datadog_sync.utils.storage.local_file import LocalFile
+
+    ids = [f"user-{i}" for i in range(100)]
+    data = StorageData()
+    data.source["users"] = {f"user-{i}": _batch_user(i) for i in range(1, 102)}  # user-0's source is missing
+    data.destination["users"] = {f"user-{i}": _batch_user(i, destination=True) for i in range(102) if i not in (1, 2)}
+    data.source["users"]["user-4"]["relationships"]["roles"]["data"][0]["id"] = "missing-role"
+    data.source["users"]["user-3"]["relationships"]["roles"]["data"][0]["id"] = "inactive-role"
+    for role in ("batch-role", "unrelated-role"):
+        data.source["roles"][role] = {"id": role, "type": "roles"}
+        data.destination["roles"][role] = {"id": "destination-role", "type": "roles"}
+
+    monkeypatch.setattr(CustomClient, "_init_session", AsyncMock())
+    monkeypatch.setattr(CustomClient, "_end_session", AsyncMock())
+    # Fail closed on any unexpected transport rather than reaching a live endpoint.
+    monkeypatch.setattr(CustomClient, "get", AsyncMock(side_effect=AssertionError("unexpected GET")))
+    monkeypatch.setattr(CustomClient, "delete", AsyncMock(side_effect=AssertionError("unexpected DELETE")))
+    runs = []
+    for targeted in (False, True):
+        root = tmp_path / ("targeted" if targeted else "type-scoped")
+        root.mkdir()
+        src, dst = root / "source", root / "destination"
+        backend = LocalFile(str(src), str(dst), resource_per_file=True)
+        backend.put(Origin.ALL, deepcopy(data))
+        unrelated_before = {
+            p: p.read_bytes()
+            for base in (src, dst)
+            for p in base.glob("*.json")
+            if p.name.startswith(("users.user-100.", "users.user-101.", "roles.unrelated-role."))
+        }
+        api_users = {f"destination-{i}": _batch_user(i, destination=True) for i in range(102) if i != 1}
+        writes = []
+
+        async def post(path, body):
+            assert path == "/api/v2/users"
+            user = deepcopy(body["data"])
+            index = int(user["attributes"]["email"].split("@")[0].removeprefix("fixture-"))
+            assert index == 1, "existing destination handle must not create a duplicate"
+            user["id"] = f"destination-{index}"
+            writes.append(("create", user["id"], deepcopy(body)))
+            api_users[user["id"]] = user
+            return {"data": deepcopy(user)}
+
+        async def patch_user(path, body):
+            user_id = path.removeprefix("/api/v2/users/")
+            user = api_users[user_id]
+            user["attributes"].update(body["data"]["attributes"])
+            writes.append(("update", user_id, deepcopy(body)))
+            return {"data": deepcopy(user)}
+
+        def paginate(_client, _method):
+            async def request(path, **kwargs):
+                assert path in ("/api/v2/users", "/api/v2/roles")
+                return deepcopy(list(api_users.values())) if path.endswith("users") else []
+
+            return request
+
+        monkeypatch.setattr(CustomClient, "post", AsyncMock(side_effect=post))
+        monkeypatch.setattr(CustomClient, "patch", AsyncMock(side_effect=patch_user))
+        monkeypatch.setattr(CustomClient, "paginated_request", paginate)
+        loaded = []
+        original_load = State.load_state
+
+        def load(state, *args, **kwargs):
+            original_load(state, *args, **kwargs)
+            loaded.append((state, set(state.source["users"])))
+
+        args = [
+            "--json",
+            "sync",
+            "--resources=users",
+            "--resource-per-file",
+            "--minimize-reads",
+            "--filter-operator=AND",
+            "--filter",
+            f"Type=users;Name=id;Value=({'|'.join(ids)});Operator=ExactMatch",
+            "--filter",
+            "Type=users;Name=attributes.status;Value=Active;Operator=ExactMatch",
+            "--source-resources-path",
+            str(src),
+            "--destination-resources-path",
+            str(dst),
+            "--no-validate",
+            "--no-verify-ddr-status",
+            "--no-send-metrics",
+            "--no-create-global-downtime",
+        ]
+        if targeted:
+            # Disjoint types must not widen the users load.
+            args += ["--id-file", str(_write_payload(root, {"users": ids, "monitors": ["not-in-scope"]}))]
+        with patch.object(State, "load_state", load), patch.object(
+            LocalFile, "get_single", autospec=True, side_effect=LocalFile.get_single
+        ) as single, patch.object(LocalFile, "get", autospec=True, side_effect=LocalFile.get) as bulk, patch.object(
+            LocalFile, "delete"
+        ) as delete, patch(
+            "builtins.open", wraps=open
+        ) as file_io:
+            result = CliRunner().invoke(cli, args)
+        # Existing CLI behavior: a missing-role error fails the invocation,
+        # while unrelated users still complete and state is persisted.
+        assert result.exit_code == 1, result.output + str(result.exception)
+        state, initially_loaded = loaded[0]
+        events = [json.loads(line) for line in result.output.splitlines()]
+        outcomes = {e["id"]: e for e in events if e.get("type") == "outcome" and e.get("id") in ids}
+        assert len(outcomes) == 99  # missing source is not applied, even with destination state
+        assert outcomes["user-3"]["status"] == "filtered"
+        assert outcomes["user-4"]["status"] == "skipped"
+        assert outcomes["user-4"]["failure_class"] == "connection_error"
+        assert outcomes["user-5"]["status"] == "skipped"
+        assert sum(e["status"] == "success" for e in outcomes.values()) == 96
+        assert len(writes) == 96
+        assert {uid for _, uid, _ in writes} == {f"destination-{i}" for i in (1, 2, *range(6, 100))}
+        assert set(state.source["roles"]) == {"batch-role"}
+        assert set(state.destination["roles"]) == {"batch-role"}
+        assert {(c.args[1], c.args[2]) for c in single.call_args_list if c.args[1] == "roles"} == {
+            ("roles", "batch-role"),
+            ("roles", "missing-role"),
+        }
+        delete.assert_not_called()
+        assert "prune_status=gated_no_authoritative" in result.output
+        if targeted:
+            assert state._exact_ids == {"users": ids}
+            assert initially_loaded == set(ids) - {"user-0"}
+            assert "strategy=id_targeted" in result.output
+            bulk.assert_not_called()
+            assert single.call_count == 102  # 100 users + two lazy role lookups (two origins each)
+            written_paths = {Path(c.args[0]) for c in file_io.call_args_list if len(c.args) > 1 and "w" in c.args[1]}
+            expected_paths = {src / f"users.{uid}.json" for uid in ids if uid != "user-0"}
+            expected_paths |= {dst / f"users.{uid}.json" for uid in ids}
+            expected_paths |= {src / "roles.batch-role.json", dst / "roles.batch-role.json"}
+            assert written_paths == expected_paths
+            assert all(p.read_bytes() == content for p, content in unrelated_before.items())
+        else:
+            assert state._exact_ids is None
+            assert "strategy=type_scoped" in result.output
+            assert len(initially_loaded) == 101
+        persisted = backend.get(Origin.ALL)
+        runs.append((outcomes, sorted(writes), {uid: persisted.destination["users"][uid] for uid in ids}))
+    assert runs[0] == runs[1]  # identical batch outcomes, API diffs/payloads, and persisted user mappings
