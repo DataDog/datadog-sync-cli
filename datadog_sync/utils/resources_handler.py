@@ -198,6 +198,7 @@ class ResourcesHandler:
         self._import_attempts_by_type: Dict[str, int] = defaultdict(int)
         self._import_transient_failures_by_type: Dict[str, int] = defaultdict(int)
         self.outcome_counts: Counter = Counter()
+        self._role_mapping_error: Optional[Exception] = None
 
     @staticmethod
     def _sanitize_reason(err: Exception) -> Tuple[str, str]:
@@ -432,10 +433,7 @@ class ResourcesHandler:
         resource_types = {rt for rt, _ in self._dependency_graph}
         for deps in self._dependency_graph.values():
             resource_types.update(rt for rt, _ in deps)
-        await self.worker.init_workers(self._map_existing_resources_cb, None, len(resource_types))
-        for resource_type in resource_types:
-            self.worker.work_queue.put_nowait(resource_type)
-        await self.worker.schedule_workers()
+        await self._map_existing_resources(resource_types)
 
         # Run pre-apply hooks
         await self.worker.init_workers(self._pre_apply_hook_cb, None, len(resource_types))
@@ -667,10 +665,7 @@ class ResourcesHandler:
         resource_types = {rt for rt, _ in self._dependency_graph}
         for deps in self._dependency_graph.values():
             resource_types.update(rt for rt, _ in deps)
-        await self.worker.init_workers(self._map_existing_resources_cb, None, len(resource_types))
-        for resource_type in resource_types:
-            self.worker.work_queue.put_nowait(resource_type)
-        await self.worker.schedule_workers()
+        await self._map_existing_resources(resource_types)
 
         # Run pre-apply hooks
         await self.worker.init_workers(self._pre_apply_hook_cb, None, len(resource_types))
@@ -1390,12 +1385,24 @@ class ResourcesHandler:
             if not r_class.resource_config.concurrent:
                 r_class.resource_config.async_lock.release()
 
+    async def _map_existing_resources(self, resource_types: Set[str]) -> None:
+        self._role_mapping_error = None
+        await self.worker.init_workers(self._map_existing_resources_cb, None, len(resource_types))
+        for resource_type in resource_types:
+            self.worker.work_queue.put_nowait(resource_type)
+        await self.worker.schedule_workers()
+        # Workers swallow callback exceptions; an unsafe role map must still abort sync/diffs.
+        if self._role_mapping_error is not None:
+            raise self._role_mapping_error
+
     async def _map_existing_resources_cb(self, resource_type: str) -> None:
         try:
             r_class = self.config.resources[resource_type]
             if not r_class.resource_config.skip_resource_mapping:
                 await r_class.map_existing_resources()
         except Exception as e:
+            if resource_type == "roles":
+                self._role_mapping_error = e
             self.config.logger.error(f"error while mapping existing resources: {str(e)}", resource_type=resource_type)
             raise
 

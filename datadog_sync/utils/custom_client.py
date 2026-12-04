@@ -277,6 +277,7 @@ class CustomClient:
     def paginated_request(self, func: Awaitable) -> Awaitable:
         async def wrapper(*args, **kwargs):
             pagination_config = kwargs.pop("pagination_config", self.default_pagination)
+            require_complete = kwargs.pop("require_complete", False)
 
             page_size = pagination_config.page_size
             page_number = pagination_config.page_number
@@ -345,6 +346,8 @@ class CustomClient:
                         # we're in the except and our page size is 1, we've found the bad resources
                         error_handled = False
                         if page_size == 1:
+                            if require_complete:
+                                raise
                             log.warning("Error isolated, skipping resource:")
                             log.warning(
                                 f"Fetching {args[0]} "
@@ -390,6 +393,8 @@ class CustomClient:
                             f"Downstream syncs may show missing-dependency cascades. "
                             f"Error: {err}"
                         )
+                        if require_complete:
+                            raise
                         break
 
                 # made it through the try/except no increase the page number and idx
