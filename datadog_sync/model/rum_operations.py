@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Optional, List, Dict, Tuple
 
 from datadog_sync.utils.base_resource import BaseResource, ResourceConfig
 from datadog_sync.utils.custom_client import PaginationConfig
-from datadog_sync.utils.resource_utils import CustomClientHTTPError
 
 if TYPE_CHECKING:
     from datadog_sync.utils.custom_client import CustomClient
@@ -89,16 +88,18 @@ class RUMOperations(BaseResource):
         # destination app may have been recreated with a new ID since the
         # last sync, so the old operation's application_id won't match.
         op_name = resource.get("attributes", {}).get("name", "")
-        try:
-            existing = await destination_client.get(self._search_path)
-            for op in existing.get("data", []):
-                op_attrs = op.get("attributes", {})
-                if op_attrs.get("name") == op_name:
-                    self.config.state.destination[self.resource_type][_id] = op
-                    return await self.update_resource(_id, resource)
-        except CustomClientHTTPError as e:
-            if e.status_code != 404:
-                raise
+        # Paginate the search: the conflicting operation may live beyond the
+        # first page (page[offset]/page[limit], max 100) in larger orgs, and a
+        # single-page GET would miss it and raise 409 even though it exists.
+        existing = await destination_client.paginated_request(destination_client.get)(
+            self._search_path,
+            pagination_config=self.pagination_config,
+        )
+        for op in existing:
+            op_attrs = op.get("attributes", {})
+            if op_attrs.get("name") == op_name:
+                self.config.state.destination[self.resource_type][_id] = op
+                return await self.update_resource(_id, resource)
 
         payload = {"data": resource}
         resp = await destination_client.post(self.resource_config.base_path, payload)
