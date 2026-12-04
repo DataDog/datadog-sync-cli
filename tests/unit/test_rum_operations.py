@@ -90,8 +90,10 @@ def test_import_resource_passthrough():
 def test_create_resource_posts_without_id():
     ops = RUMOperations(MagicMock())
     dest = AsyncMock()
-    # Reconciliation GET returns no matching operation
-    dest.get = AsyncMock(return_value={"data": []})
+    # Reconciliation search returns no matching operation
+    # (paginated_request(get) returns the accumulated list)
+    wrapper_mock = AsyncMock(return_value=[])
+    dest.paginated_request = MagicMock(return_value=wrapper_mock)
     dest.post = AsyncMock(return_value={"data": _op("op-dst", app_id="app-dst")})
     ops.config.destination_client = dest
 
@@ -117,7 +119,9 @@ def test_create_resource_reconciles_existing_destination():
     dest = AsyncMock()
     # Existing op has a DIFFERENT app_id (old app from previous sync)
     existing = _op("op-existing", app_id="old-app-id", name="checkout-flow")
-    dest.get = AsyncMock(return_value={"data": [existing]})
+    # paginated_request(get) returns the accumulated list of operations
+    wrapper_mock = AsyncMock(return_value=[existing])
+    dest.paginated_request = MagicMock(return_value=wrapper_mock)
     dest.put = AsyncMock(return_value={"data": existing})
     dest.post = AsyncMock()
     ops.config.destination_client = dest
@@ -133,6 +137,12 @@ def test_create_resource_reconciles_existing_destination():
     dest.put.assert_awaited_once()
     # state was hydrated with the existing destination operation
     assert ops.config.state.destination["rum_operations"]["op-1"]["id"] == "op-existing"
+    # The reconciliation search is paginated (not a single first-page GET)
+    dest.paginated_request.assert_called_once_with(dest.get)
+    wrapper_mock.assert_called_once_with(
+        "/api/v2/rum/operations/search",
+        pagination_config=ops.pagination_config,
+    )
 
 
 def test_update_resource_puts_destination_id():
