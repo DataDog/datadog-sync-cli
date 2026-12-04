@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from datadog_sync.model.rum_operations import RUMOperations
 from datadog_sync.model.rum_operation_strong_links import RUMOperationStrongLinks
 
 
@@ -47,17 +48,21 @@ def _sl(_id, op_id="op-src", feature_id="feat-1", status="enabled"):
 
 def test_get_resources_fetches_operations_from_api_for_source():
     """For the source client (import), get_resources fetches operations from
-    the API search endpoint (state isn't populated during discovery)."""
+    the API search endpoint via paginated_request (state isn't populated
+    during discovery, and the search endpoint is paginated)."""
     sl = RUMOperationStrongLinks(MagicMock())
     client = AsyncMock()
-    # First GET: search endpoint returns 2 operations
-    # Next 2 GETs: strong_links per operation_id
-    client.get = AsyncMock(
+    # paginated_request(get) returns the accumulated operation list
+    search_wrapper = AsyncMock(return_value=[{"id": "op-a"}, {"id": "op-b"}])
+    # per-operation strong-links fetches are also paginated
+    links_wrapper = AsyncMock(
         side_effect=[
-            {"data": [{"id": "op-a"}, {"id": "op-b"}]},  # search
-            {"data": [_sl("sl-1", op_id="op-a")]},  # strong links for op-a
-            {"data": [_sl("sl-2", op_id="op-b")]},  # strong links for op-b
+            [_sl("sl-1", op_id="op-a")],  # strong links for op-a
+            [_sl("sl-2", op_id="op-b")],  # strong links for op-b
         ]
+    )
+    client.paginated_request = MagicMock(
+        side_effect=[search_wrapper, links_wrapper, links_wrapper]
     )
     sl.config.source_client = client
     sl.config.state = MagicMock()
@@ -68,43 +73,60 @@ def test_get_resources_fetches_operations_from_api_for_source():
     assert len(resources) == 2
     assert resources[0]["id"] == "sl-1"
     assert resources[1]["id"] == "sl-2"
-    # First call is the search endpoint
-    assert client.get.await_args_list[0].args[0] == "/api/v2/rum/operations/search"
-    # Subsequent calls include operation_id as a query param
-    assert client.get.await_args_list[1].kwargs["params"] == {"operation_id": "op-a"}
-    assert client.get.await_args_list[2].kwargs["params"] == {"operation_id": "op-b"}
+    # First paginated call is the operations search with the operations config
+    client.paginated_request.assert_any_call(client.get)
+    search_wrapper.assert_awaited_once_with(
+        "/api/v2/rum/operations/search",
+        pagination_config=RUMOperations.pagination_config,
+    )
+    # Subsequent per-operation fetches include operation_id and pagination
+    for call, op_id in zip(links_wrapper.await_args_list, ["op-a", "op-b"]):
+        assert call.args[0] == "/api/v2/rum/operations/strong_links"
+        assert call.kwargs == {
+            "pagination_config": sl.pagination_config,
+            "params": {"operation_id": op_id},
+        }
 
 
 def test_get_resources_uses_state_for_destination():
     """For the destination client (apply), get_resources uses state to get
-    operation IDs (rum_operations already synced)."""
+    operation IDs (rum_operations already synced), deriving ids from the
+    operation payload values rather than the mapping keys."""
     sl = RUMOperationStrongLinks(MagicMock())
     client = AsyncMock()
-    client.get = AsyncMock(
-        side_effect=[
-            {"data": [_sl("sl-1", op_id="op-dst")]},
-        ]
-    )
+    links_wrapper = AsyncMock(return_value=[_sl("sl-1", op_id="op-dst")])
+    client.paginated_request = MagicMock(return_value=links_wrapper)
     # Not the source client -> destination path
     sl.config.source_client = AsyncMock()  # different object
+    # State keys deliberately differ from the payload ids to prove the query
+    # uses the payload id, not the mapping key.
     sl.config.state = MagicMock()
-    sl.config.state.destination = {"rum_operations": {"op-dst": {"id": "op-dst"}}}
+    sl.config.state.destination = {
+        "rum_operations": {
+            "renormalized-key": {"id": "op-dst"},
+        }
+    }
 
     resources = _run(sl.get_resources(client))
 
     assert len(resources) == 1
     assert resources[0]["id"] == "sl-1"
-    # No search endpoint call; direct strong_links fetch with operation_id
-    assert client.get.await_count == 1
-    assert client.get.await_args_list[0].kwargs["params"] == {"operation_id": "op-dst"}
+    # No search endpoint call; direct strong_links fetch with the payload id
+    client.paginated_request.assert_called_once_with(client.get)
+    links_wrapper.assert_awaited_once_with(
+        "/api/v2/rum/operations/strong_links",
+        pagination_config=sl.pagination_config,
+        params={"operation_id": "op-dst"},
+    )
 
 
 def test_get_resources_returns_empty_when_no_operations():
     """When no operations are found, get_resources returns an empty list."""
     sl = RUMOperationStrongLinks(MagicMock())
     client = AsyncMock()
-    # Source client: search returns no operations
-    client.get = AsyncMock(return_value={"data": []})
+    # Source client: paginated search returns no operations
+    search_wrapper = AsyncMock(return_value=[])
+    client.paginated_request = MagicMock(return_value=search_wrapper)
     sl.config.source_client = client
     sl.config.state = MagicMock()
     sl.config.state.destination = {"rum_operations": {}}
@@ -173,8 +195,9 @@ def test_pre_resource_action_hook_raises_skip_when_operation_id_missing():
 def test_create_resource_posts_with_derived_fields():
     sl = RUMOperationStrongLinks(MagicMock())
     dest = AsyncMock()
-    # Reconciliation GET returns no matching strong link
-    dest.get = AsyncMock(return_value={"data": []})
+    # Reconciliation search (paginated) returns no matching strong link
+    links_wrapper = AsyncMock(return_value=[])
+    dest.paginated_request = MagicMock(return_value=links_wrapper)
     dest.post = AsyncMock(return_value={"data": _sl("sl-dst", op_id="op-dst")})
     sl.config.destination_client = dest
 
@@ -201,7 +224,9 @@ def test_create_resource_reconciles_existing_destination():
     sl = RUMOperationStrongLinks(MagicMock())
     dest = AsyncMock()
     existing = _sl("sl-existing", op_id="op-dst", feature_id="feat-1")
-    dest.get = AsyncMock(return_value={"data": [existing]})
+    # Reconciliation search (paginated) returns the conflicting link
+    links_wrapper = AsyncMock(return_value=[existing])
+    dest.paginated_request = MagicMock(return_value=links_wrapper)
     dest.put = AsyncMock(return_value={"data": existing})
     dest.post = AsyncMock()
     sl.config.destination_client = dest
