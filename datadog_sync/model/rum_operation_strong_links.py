@@ -4,10 +4,13 @@
 # Copyright 2019 Datadog, Inc.
 
 from __future__ import annotations
-from typing import TYPE_CHECKING, Optional, List, Dict, Tuple
 
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
+
+from datadog_sync.model.rum_operations import RUMOperations
 from datadog_sync.utils.base_resource import BaseResource, ResourceConfig
-from datadog_sync.utils.resource_utils import CustomClientHTTPError, SkipResource
+from datadog_sync.utils.custom_client import PaginationConfig
+from datadog_sync.utils.resource_utils import SkipResource
 
 if TYPE_CHECKING:
     from datadog_sync.utils.custom_client import CustomClient
@@ -60,6 +63,14 @@ class RUMOperationStrongLinks(BaseResource):
         skip_resource_mapping=True,
     )
     # Additional RUMOperationStrongLinks specific attributes
+    # Both the operations search endpoint and the per-operation strong-links
+    # listing are paginated with page[offset]/page[limit] (max 100).
+    pagination_config = PaginationConfig(
+        page_size=100,
+        page_size_param="page[limit]",
+        page_number_param="page[offset]",
+        page_number_func=lambda idx, page_size, page_number: page_number + page_size,
+    )
 
     async def get_resources(self, client: CustomClient) -> List[Dict]:
         # The strong_links list endpoint requires at least one of operation_id
@@ -78,22 +89,34 @@ class RUMOperationStrongLinks(BaseResource):
 
         if is_source:
             # Import discovery: fetch operations from the API since state
-            # isn't populated yet (all types discover in parallel).
-            ops_resp = await client.get("/api/v2/rum/operations/search")
-            operation_ids = [op["id"] for op in ops_resp.get("data", [])]
+            # isn't populated yet (all types discover in parallel). The
+            # search endpoint is paginated, so use the standard
+            # paginated_request path (same config as RUMOperations).
+            operations = await client.paginated_request(client.get)(
+                "/api/v2/rum/operations/search",
+                pagination_config=RUMOperations.pagination_config,
+            )
+            operation_ids = [op["id"] for op in operations]
         else:
             # Destination apply: use state (rum_operations already synced).
+            # Derive ids from the operation payload values rather than the
+            # mapping keys, so renormalized state keying cannot corrupt the
+            # strong-links query ids.
             state_map = getattr(self.config.state, "destination", {})
             operations = state_map.get("rum_operations", {}) if hasattr(state_map, "get") else {}
-            operation_ids = list(operations.keys())
+            operation_ids = [op["id"] for op in operations.values() if op.get("id")]
 
         all_strong_links: List[Dict] = []
         for op_id in operation_ids:
-            resp = await client.get(
+            # The per-operation strong-links listing is also paginated
+            # (page[offset]/page[limit]); paginate it so orgs with more than
+            # one page of links for an operation don't silently miss links.
+            links = await client.paginated_request(client.get)(
                 self.resource_config.base_path,
+                pagination_config=self.pagination_config,
                 params={"operation_id": op_id},
             )
-            all_strong_links.extend(resp.get("data", []))
+            all_strong_links.extend(links)
         return all_strong_links
 
     async def import_resource(self, _id: Optional[str] = None, resource: Optional[Dict] = None) -> Tuple[str, Dict]:
@@ -151,19 +174,19 @@ class RUMOperationStrongLinks(BaseResource):
         op_id = attrs.get("operation_id", "")
         feature_id = attrs.get("feature_id", "")
         if op_id:
-            try:
-                existing = await destination_client.get(
-                    self.resource_config.base_path,
-                    params={"operation_id": op_id},
-                )
-                for sl in existing.get("data", []):
-                    sl_attrs = sl.get("attributes", {})
-                    if sl_attrs.get("operation_id") == op_id and sl_attrs.get("feature_id") == feature_id:
-                        self.config.state.destination[self.resource_type][_id] = sl
-                        return await self.update_resource(_id, resource)
-            except CustomClientHTTPError as e:
-                if e.status_code != 404:
-                    raise
+            # The per-operation listing is paginated; scan all pages for the
+            # conflicting link.
+            paginated_get = destination_client.paginated_request(destination_client.get)
+            existing = await paginated_get(
+                self.resource_config.base_path,
+                pagination_config=self.pagination_config,
+                params={"operation_id": op_id},
+            )
+            for sl in existing:
+                sl_attrs = sl.get("attributes", {})
+                if sl_attrs.get("operation_id") == op_id and sl_attrs.get("feature_id") == feature_id:
+                    self.config.state.destination[self.resource_type][_id] = sl
+                    return await self.update_resource(_id, resource)
 
         payload = {"data": resource}
         # Ensure the API type is correct: the API expects "strong_links",
