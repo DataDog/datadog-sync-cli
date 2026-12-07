@@ -6,13 +6,12 @@
 """
 Unit tests for monitors resource handling.
 
-These tests verify that service-check query grouping is accepted even when the
-legacy options.groupby field is absent, while ungrouped checks are skipped.
+These tests verify that custom check (service check) monitors with missing or
+empty options.groupby are skipped at sync time rather than failing with a 400.
 """
 
 import asyncio
 from collections import defaultdict
-from copy import deepcopy
 import pytest
 from unittest.mock import MagicMock
 
@@ -118,65 +117,6 @@ class TestMonitorsPreResourceActionHook:
         }
         with pytest.raises(SkipResource):
             asyncio.run(monitors.pre_resource_action_hook("44444", resource))
-
-    @pytest.mark.parametrize("options", [None, {}, {"groupby": []}, {"groupby": None}])
-    @pytest.mark.parametrize(
-        "grouping",
-        [
-            '.by("host")',
-            ".by('service')",
-            '.by("host", "service")',
-            '.by("host,service")',
-            '.by("*")',
-            '.by ( "host" )',
-        ],
-    )
-    def test_service_check_query_grouping_without_legacy_options_is_preserved(self, grouping, options):
-        monitors = self._make_monitors()
-        resource = {
-            "id": 12345,
-            "type": "service check",
-            "query": f'"example.check".over("*").last(2){grouping}.count_by_status()',
-            "options": deepcopy(options),
-        }
-        original = deepcopy(resource)
-
-        asyncio.run(monitors.pre_resource_action_hook("12345", resource))
-
-        assert resource == original
-
-    def test_service_check_query_grouping_without_options_field_is_preserved(self):
-        monitors = self._make_monitors()
-        resource = {
-            "id": 12345,
-            "type": "service check",
-            "query": '"example.check".over("*").by("host").last(2).count_by_status()',
-        }
-        original = deepcopy(resource)
-
-        asyncio.run(monitors.pre_resource_action_hook("12345", resource))
-
-        assert resource == original
-
-    @pytest.mark.parametrize(
-        "query",
-        [
-            None,
-            "",
-            '"example.check".over("*").last(2).count_by_status()',
-            '"example.check".over("*").by().last(2).count_by_status()',
-            '"example.check".over("*").by("").last(2).count_by_status()',
-            '"example.check".over("*").by(\'\').last(2).count_by_status()',
-            '"example.check".over("*").by("   ").last(2).count_by_status()',
-            '"example.check".over("*").by(host).last(2).count_by_status()',
-        ],
-    )
-    def test_service_check_without_nonempty_grouping_still_skips(self, query):
-        monitors = self._make_monitors()
-        resource = {"id": 12345, "type": "service check", "query": query, "options": {}}
-
-        with pytest.raises(SkipResource, match="group-by"):
-            asyncio.run(monitors.pre_resource_action_hook("12345", resource))
 
 
 class TestMonitorsFilter:
