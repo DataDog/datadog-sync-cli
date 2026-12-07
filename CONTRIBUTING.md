@@ -41,6 +41,16 @@ Your pull request must pass all CI tests. If you're seeing
 an error and don't think it's your fault, it may not be! [Join us on Slack][5] or send us an email, and together we'll
 get it sorted out.
 
+### CI for pull requests from forks
+
+Fork pull requests run lint, executable builds, and the non-integration test suite without requiring Datadog credentials.
+The live integration job runs for same-repository pull requests and scheduled runs; it is skipped for fork pull requests
+because GitHub does not provide repository secrets to them.
+
+To validate a fork contribution against live test organizations, a maintainer must first review the changes, push the
+reviewed code to a branch in this repository, and manually run the **Run Integrations Tests** workflow on that branch.
+Never copy repository secrets into a contributor's fork or change the workflow to execute fork code with secrets.
+
 ### Keep it small, focused
 
 Avoid changing too many things at once. For instance if you're fixing two different
