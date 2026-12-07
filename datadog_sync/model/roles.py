@@ -514,11 +514,11 @@ class Roles(BaseResource):
         # Destination roles mapping
         try:
             destination_roles_resp = await destination_client.paginated_request(destination_client.get)(
-                self.resource_config.base_path
+                self.resource_config.base_path, require_complete=True
             )
         except CustomClientHTTPError as e:
             self.config.logger.error("error retrieving roles: %s", e)
-            return destination_roles_mapping
+            raise
 
         for role in destination_roles_resp:
             destination_roles_mapping[role["attributes"]["name"]] = role
