@@ -1,5 +1,17 @@
 # Changelog
 
+## 7.0.5 / 2026-12-07
+
+### Fixed
+* Fix shared mobile samples and query-grouped service-check monitors by @riyazsh in https://github.com/DataDog/datadog-sync-cli/pull/759
+* Fix CI for fork pull requests by @riyazsh in https://github.com/DataDog/datadog-sync-cli/pull/760
+* fix(monitors): restore query-grouped service-check monitors by @YousefHadder in https://github.com/DataDog/datadog-sync-cli/pull/751
+
+## New Contributors
+* @YousefHadder made their first contribution in https://github.com/DataDog/datadog-sync-cli/pull/751
+
+**Full Changelog**: https://github.com/DataDog/datadog-sync-cli/compare/7.0.4...7.0.5
+
 ## 7.0.4 / 2026-12-07
 
 ### Fixed
