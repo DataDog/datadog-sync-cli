@@ -1,5 +1,17 @@
 # Changelog
 
+## 7.0.4 / 2026-12-07
+
+### Fixed
+* Preserve pagination offsets when reducing page size by @nathantournant in https://github.com/DataDog/datadog-sync-cli/pull/757
+### Added
+* Fail closed on incomplete destination role maps by @nathantournant in https://github.com/DataDog/datadog-sync-cli/pull/756
+
+## New Contributors
+* @AliDatadog made their first contribution in https://github.com/DataDog/datadog-sync-cli/pull/753
+
+**Full Changelog**: https://github.com/DataDog/datadog-sync-cli/compare/7.0.3...7.0.4
+
 ## 7.0.3 / 2026-11-30
 
 ### Fixed
