@@ -22,6 +22,10 @@ _log = logging.getLogger(LOGGER_NAME)
 # Case-insensitive to guard against `BY {...}` in copy-pasted queries.
 _HAS_GROUP_RE = re.compile(r"by\s*\{[^}]+\}|\.by\s*\(", re.IGNORECASE)
 
+# Service-check grouping normally lives in query.by("host"), not options.groupby.
+# Require a nonempty quoted group; the API remains responsible for full query validation.
+_SERVICE_CHECK_GROUP_RE = re.compile(r"""\.by\s*\(\s*(?:"[^"\s][^"]*"|'[^'\s][^']*')\s*(?:,|\))""", re.IGNORECASE)
+
 
 def _variables_have_group_by(variables) -> bool:
     """True iff any formula/function `variables` entry declares grouping.
@@ -121,12 +125,14 @@ class Monitors(BaseResource):
     async def pre_resource_action_hook(self, _id, resource: Dict) -> None:
         if resource.get("type") == "service check":
             groupby = (resource.get("options") or {}).get("groupby", [])
-            if not groupby:
+            query = resource.get("query")
+            query_has_groupby = isinstance(query, str) and _SERVICE_CHECK_GROUP_RE.search(query)
+            if not groupby and not query_has_groupby:
                 raise SkipResource(
                     _id,
                     self.resource_type,
-                    "Deprecated resource configuration: Custom check monitor requires at least one group-by. "
-                    "Update the source monitor's options.groupby before syncing.",
+                    "Deprecated resource configuration: Custom check monitor requires at least one group-by "
+                    "in its query or options.groupby before syncing.",
                 )
 
         # Schema migrations for source/destination API drift. Older source payloads

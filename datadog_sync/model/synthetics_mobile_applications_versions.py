@@ -13,8 +13,15 @@ import ssl
 from typing import Optional, List, Dict, Tuple, cast
 
 from datadog_sync.utils.base_resource import BaseResource, ResourceConfig
+from datadog_sync.model.synthetics_mobile_applications import _read_shared_mobile_resource
 from datadog_sync.utils.custom_client import CustomClient
 from datadog_sync.utils.resource_utils import SkipResource
+
+
+SHARED_MOBILE_APPLICATION_VERSIONS = {
+    "00000000-0000-0000-0000-000000000001": "00000000-0000-0000-0000-000000000000",
+    "00000000-0000-0000-0000-000000000011": "00000000-0000-0000-0000-000000000010",
+}
 
 
 class SyntheticsMobileApplicationsVersions(BaseResource):
@@ -58,7 +65,19 @@ class SyntheticsMobileApplicationsVersions(BaseResource):
         return resource["id"], resource
 
     async def pre_resource_action_hook(self, _id, resource: Dict) -> None:
-        pass
+        if _id in SHARED_MOBILE_APPLICATION_VERSIONS:
+            # Adopt before diffing: old clones can have identical metadata while
+            # still mapping to the wrong ID for dependent mobile tests.
+            _, destination = await _read_shared_mobile_resource(
+                self.config.destination_client,
+                self.resource_config.base_path,
+                _id,
+                SHARED_MOBILE_APPLICATION_VERSIONS[_id],
+            )
+            self.config.state.destination[self.resource_type][_id] = destination
+            raise SkipResource(
+                _id, self.resource_type, "Shared default application version already exists on destination"
+            )
 
     async def pre_apply_hook(self) -> None:
         pass
@@ -172,6 +191,14 @@ class SyntheticsMobileApplicationsVersions(BaseResource):
         return file_name, destination_application_id
 
     async def create_resource(self, _id: str, resource: Dict) -> Tuple[str, Dict]:
+        if _id in SHARED_MOBILE_APPLICATION_VERSIONS:
+            return await _read_shared_mobile_resource(
+                self.config.destination_client,
+                self.resource_config.base_path,
+                _id,
+                SHARED_MOBILE_APPLICATION_VERSIONS[_id],
+            )
+
         file_name, application_id = await self._create_mobile_version(_id, resource)
 
         self.config.logger.debug(f"got file_name: {file_name} and application_id: {application_id}")
@@ -182,6 +209,14 @@ class SyntheticsMobileApplicationsVersions(BaseResource):
         return _id, resp
 
     async def update_resource(self, _id: str, resource: Dict) -> Tuple[str, Dict]:
+        if _id in SHARED_MOBILE_APPLICATION_VERSIONS:
+            return await _read_shared_mobile_resource(
+                self.config.destination_client,
+                self.resource_config.base_path,
+                _id,
+                SHARED_MOBILE_APPLICATION_VERSIONS[_id],
+            )
+
         destination_client = self.config.destination_client
         destination_resource = self.config.state.destination[self.resource_type][_id]
         destination_id = destination_resource["id"]
@@ -199,6 +234,9 @@ class SyntheticsMobileApplicationsVersions(BaseResource):
         return _id, resp
 
     async def delete_resource(self, _id: str) -> None:
+        if _id in SHARED_MOBILE_APPLICATION_VERSIONS:
+            raise SkipResource(_id, self.resource_type, "Shared default application version is managed by Datadog")
+
         destination_client = self.config.destination_client
         await destination_client.delete(
             self.resource_config.base_path + f"/{self.config.state.destination[self.resource_type][_id]['id']}"
