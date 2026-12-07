@@ -286,7 +286,8 @@ class CustomClient:
             idx = 0
             original_page_size = page_size
             restore_page_size = False
-            resources_attempted = 0
+            default_page_numbers = pagination_config.page_number_func is page_number_func
+            resources_attempted = page_number * page_size if default_page_numbers else 0
             saved_idx = idx
             save_idx = True
 
@@ -327,7 +328,11 @@ class CustomClient:
                     if restore_page_size:
                         if resources_attempted % original_page_size == 0:
                             page_size = original_page_size
-                            page_number = pagination_config.page_number_func(idx, page_size, page_number)
+                            if default_page_numbers:
+                                # remaining_func needs the page just completed at the restored size.
+                                page_number = resources_attempted // page_size - 1
+                            else:
+                                page_number = pagination_config.page_number_func(idx, page_size, page_number)
                             restore_page_size = False
                             idx = saved_idx
                             save_idx = True
@@ -370,7 +375,8 @@ class CustomClient:
                             # set the page_size, idx, and page_number in that order
                             page_size = new_page_size
                             idx = resources_attempted // page_size - 1
-                            page_number = pagination_config.page_number_func(idx, page_size, page_number)
+                            if not default_page_numbers:
+                                page_number = pagination_config.page_number_func(idx, page_size, page_number)
                         remaining = 1  # after this error we need to keep processing
                     else:
                         # Non-5xx failure mid-pagination (e.g. 403 Forbidden
@@ -393,7 +399,10 @@ class CustomClient:
                         break
 
                 # made it through the try/except no increase the page number and idx
-                page_number = pagination_config.page_number_func(idx, page_size, page_number)
+                if default_page_numbers:
+                    page_number = resources_attempted // page_size
+                else:
+                    page_number = pagination_config.page_number_func(idx, page_size, page_number)
                 idx += 1
 
             # return our list of good resources
