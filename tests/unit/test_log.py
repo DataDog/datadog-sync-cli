@@ -15,6 +15,8 @@ import json
 from io import StringIO
 from unittest.mock import patch
 
+import pytest
+
 from datadog_sync.utils.log import Log
 
 
@@ -61,6 +63,45 @@ class TestLogJsonMode:
         assert parsed["type"] == "log"
         assert parsed["level"] == "debug"
         assert parsed["message"] == "debug detail"
+
+    @pytest.mark.parametrize("method", ["debug", "info", "warning", "error", "exception"])
+    @pytest.mark.parametrize(
+        "msg,args,expected",
+        [
+            ("x=%s y=%d", ("a", 2), "x=a y=2"),
+            ("100% complete", (), "100% complete"),
+            ("%d", ("a",), "%d ('a',)"),
+            ("bad %q", ("a",), "bad %q ('a',)"),
+            ("%(k)s", ({"k": "value"},), "value"),
+            ("%(missing)s", ({"k": "value"},), "%(missing)s {'k': 'value'}"),
+        ],
+    )
+    def test_json_message_formatting(self, method, msg, args, expected):
+        logger = Log(verbose=True, emit_json=True)
+        buf = StringIO()
+        with patch("sys.stdout", buf):
+            getattr(logger, method)(msg, *args, resource_type="monitors", _id="123")
+        assert json.loads(buf.getvalue()) == {
+            "type": "log",
+            "level": "error" if method == "exception" else method,
+            "message": expected,
+            "resource_type": "monitors",
+            "id": "123",
+        }
+        assert logger.exception_logged == (method in ("error", "exception"))
+
+    @pytest.mark.parametrize("method", ["debug", "info", "warning", "error", "exception"])
+    def test_json_message_with_broken_str_does_not_raise(self, method):
+        class BrokenString:
+            def __str__(self):
+                raise RuntimeError("cannot format")
+
+        arg = BrokenString()
+        logger = Log(verbose=True, emit_json=True)
+        buf = StringIO()
+        with patch("sys.stdout", buf):
+            getattr(logger, method)("arg=%s", arg)
+        assert json.loads(buf.getvalue())["message"] == f"arg=%s {(arg,)!r}"
 
     def test_warning_emits_json_to_stdout(self):
         logger = Log(verbose=False, emit_json=True)
