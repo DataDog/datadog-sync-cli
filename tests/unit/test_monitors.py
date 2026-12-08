@@ -602,7 +602,19 @@ class TestMonitorsSchemaMigrations:
 
         assert resource == original
 
-    @pytest.mark.parametrize("variable_query", [None, {}, [], 42, "sum:example.usage{*}"])
+    @pytest.mark.parametrize(
+        "variable_query",
+        [
+            None,
+            {},
+            [],
+            42,
+            "sum:example.usage{*}",
+            "sum:example.standby{env:prod}",
+            "sum:example.by{env:prod}",
+            "sum:by{env:prod}",
+        ],
+    )
     def test_notify_by_star_dropped_when_variable_queries_have_no_grouping(self, variable_query):
         """Ungrouped or malformed variable queries must not bypass the existing cleanup."""
         monitors = self._make_monitors()

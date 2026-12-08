@@ -21,6 +21,9 @@ _log = logging.getLogger(LOGGER_NAME)
 #   - `.by('host')` or `.by("host, service")` (log / event-v2 / process alerts)
 # Case-insensitive to guard against `BY {...}` in copy-pasted queries.
 _HAS_GROUP_RE = re.compile(r"by\s*\{[^}]+\}|\.by\s*\(", re.IGNORECASE)
+# In variable metric queries, brace grouping must follow the metric's tag scope.
+# Otherwise metric names such as "standby" or "example.by" look like grouping.
+_VARIABLE_QUERY_GROUP_RE = re.compile(r"\}\s*by\s*\{[^}]+\}|\.by\s*\(", re.IGNORECASE)
 _SERVICE_CHECK_GROUP_RE = re.compile(
     r"""\.by\s*\(\s*(?:"[^"\s]+"|'[^'\s]+')(?:\s*,\s*(?:"[^"\s]+"|'[^'\s]+'))*\s*\)""",
     re.IGNORECASE,
@@ -41,7 +44,7 @@ def _variables_have_group_by(variables) -> bool:
         if var.get("group_by"):
             return True
         query = var.get("query")
-        if isinstance(query, str) and _HAS_GROUP_RE.search(query):
+        if isinstance(query, str) and _VARIABLE_QUERY_GROUP_RE.search(query):
             return True
     return False
 
