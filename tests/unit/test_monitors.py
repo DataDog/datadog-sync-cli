@@ -405,8 +405,8 @@ class TestMonitorsSchemaMigrations:
         assert "notify_by" not in resource["options"]
 
     def test_notify_by_star_preserved_on_grouped_query(self):
-        """notify_by=['*'] on a query WITH groups is meaningful (per-group notify);
-        must be preserved."""
+        """notify_by=['*'] keeps notifications combined across query groups;
+        it must be preserved."""
         monitors = self._make_monitors()
         resource = {
             "id": 8,
@@ -466,8 +466,8 @@ class TestMonitorsSchemaMigrations:
 
     def test_notify_by_star_preserved_on_log_alert_grouped_query(self):
         """Log alert grouping uses `.by('host')` parenthesized syntax, not
-        `by {host}`. A grouped log alert with notify_by=['*'] means
-        per-group notification; MUST NOT be dropped."""
+        `by {host}`. A grouped log alert with notify_by=['*'] must
+        keep its simple-alert notification behavior."""
         monitors = self._make_monitors()
         resource = {
             "id": 14,
@@ -531,7 +531,7 @@ class TestMonitorsSchemaMigrations:
     def test_notify_by_star_preserved_when_variables_have_group_by(self):
         """Formula/function monitors carry grouping in options.variables[*].group_by,
         NOT in the query string. Preserve notify_by=['*'] in that case — dropping
-        would silently downgrade per-group notification to a simple monitor."""
+        would change the monitor's simple-alert notification behavior."""
         monitors = self._make_monitors()
         resource = {
             "id": 19,
@@ -546,6 +546,78 @@ class TestMonitorsSchemaMigrations:
         }
         asyncio.run(monitors.pre_resource_action_hook("19", resource))
         assert resource["options"]["notify_by"] == ["*"]
+
+    @pytest.mark.parametrize(
+        "metric",
+        ["datadog.usage.apm.ingested_spans", "datadog.usage_v2.apm_ingested_spans"],
+    )
+    @pytest.mark.parametrize("notify_by", [["*"], ["service"]])
+    def test_usage_monitor_preserves_notification_settings_for_grouped_variable_query(self, metric, notify_by):
+        """Grouping in a usage query variable must not change simple or multi-alert notifications."""
+        monitors = self._make_monitors()
+        resource = {
+            "id": 12345,
+            "name": "Usage monitor",
+            "type": "datadog-usage alert",
+            "query": 'formula("query1").last("30d").change("relative") > 200',
+            "options": {
+                "thresholds": {"critical": 200},
+                "notify_by": notify_by,
+                "variables": [
+                    {
+                        "data_source": "datadog_usage",
+                        "query": f"sum:{metric}{{*}} by {{service}}",
+                        "name": "query1",
+                        "aggregator": "sum",
+                    }
+                ],
+            },
+        }
+        original = deepcopy(resource)
+
+        asyncio.run(monitors.pre_resource_action_hook("12345", resource))
+
+        assert resource == original
+
+    @pytest.mark.parametrize(
+        "grouped_query",
+        ["sum:example.usage{*} BY {service}", 'events("*").rollup("count").by("service").last("5m")'],
+    )
+    def test_notify_by_star_preserved_when_later_variable_query_has_grouping(self, grouped_query):
+        monitors = self._make_monitors()
+        resource = {
+            "type": "datadog-usage alert",
+            "query": 'formula("query1 + query2").last("30d") > 200',
+            "options": {
+                "notify_by": ["*"],
+                "variables": [
+                    {"name": "query1", "query": "sum:example.usage{*}"},
+                    {"name": "query2", "query": grouped_query},
+                ],
+            },
+        }
+        original = deepcopy(resource)
+
+        asyncio.run(monitors.pre_resource_action_hook("12345", resource))
+
+        assert resource == original
+
+    @pytest.mark.parametrize("variable_query", [None, {}, [], 42, "sum:example.usage{*}"])
+    def test_notify_by_star_dropped_when_variable_queries_have_no_grouping(self, variable_query):
+        """Ungrouped or malformed variable queries must not bypass the existing cleanup."""
+        monitors = self._make_monitors()
+        resource = {
+            "type": "datadog-usage alert",
+            "query": 'formula("query1").last("30d") > 200',
+            "options": {
+                "notify_by": ["*"],
+                "variables": [None, "not-a-variable", {"name": "query1", "query": variable_query}],
+            },
+        }
+
+        asyncio.run(monitors.pre_resource_action_hook("12345", resource))
+
+        assert "notify_by" not in resource["options"]
 
     def test_notify_by_star_dropped_when_variables_have_no_group_by(self):
         """Formula/function monitor with variables but no group_by on any

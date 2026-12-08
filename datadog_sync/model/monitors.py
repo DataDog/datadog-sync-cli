@@ -28,18 +28,20 @@ _SERVICE_CHECK_GROUP_RE = re.compile(
 
 
 def _variables_have_group_by(variables) -> bool:
-    """True iff any formula/function `variables` entry declares grouping.
+    """Recognize grouping in structured variables and variable query strings.
 
-    Event-v2 (and similar formula-and-function monitor types) can express
-    grouping via `options.variables[*].group_by` — a structured field that
-    never appears in the query string. If any variable has a non-empty
-    `group_by`, the monitor is grouped and callers must NOT treat the
-    query as ungrouped based on the query string alone.
+    Formula monitors may keep grouping in variables[*].group_by or inside
+    variables[*].query, rather than in the top-level formula query.
     """
     if not isinstance(variables, list):
         return False
     for var in variables:
-        if isinstance(var, dict) and var.get("group_by"):
+        if not isinstance(var, dict):
+            continue
+        if var.get("group_by"):
+            return True
+        query = var.get("query")
+        if isinstance(query, str) and _HAS_GROUP_RE.search(query):
             return True
     return False
 
@@ -176,10 +178,10 @@ class Monitors(BaseResource):
             # Grouping syntax varies by monitor type:
             #   - query / metric alert:   `by {host, service}`
             #   - log / event / process:  `.by('host')` or `.by("host, service")`
-            # Formula/function monitors (event-v2 in particular) can also express
-            # grouping via `options.variables[*].group_by`, which is invisible
-            # to a query-string regex. Treat any non-empty group_by in variables
-            # as "grouped" and skip the drop, preserving the sentinel.
+            # Formula/function monitors can express grouping in
+            # options.variables[*].group_by or inside variables[*].query.
+            # A top-level formula query alone cannot establish that the monitor
+            # is ungrouped. Preserve the sentinel if any variable has grouping.
             notify_by = options.get("notify_by")
             query = resource.get("query")
             if (
