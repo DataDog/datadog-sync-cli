@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import logging
 
 from datadog_sync.constants import LOGGER_NAME
@@ -54,8 +55,15 @@ class Log:
             _configure_logging(verbose)
             self.logger.propagate = True
 
-    def _emit_log_json(self, level: str, msg: str, resource_type: str = "", _id: str = "") -> None:
+    def _emit_log_json(self, level: str, msg: str, args: tuple = (), resource_type: str = "", _id: str = "") -> None:
         """Write a single NDJSON log event to stdout."""
+        if args:
+            try:
+                if len(args) == 1 and isinstance(args[0], Mapping) and args[0]:
+                    args = args[0]
+                msg = msg % args
+            except Exception:
+                msg = f"{msg} {args!r}"
         event = {"type": "log", "level": level, "message": msg}
         if resource_type:
             event["resource_type"] = resource_type
@@ -66,7 +74,7 @@ class Log:
     def debug(self, msg, *arg, _id: str = "", resource_type: str = ""):
         if self._emit_json:
             if self._log_level <= logging.DEBUG:
-                self._emit_log_json("debug", msg, resource_type=resource_type, _id=_id)
+                self._emit_log_json("debug", msg, args=arg, resource_type=resource_type, _id=_id)
             return
         if resource_type or _id:
             msg = f"[{resource_type} - {_id}] - {msg}"
@@ -74,7 +82,7 @@ class Log:
 
     def exception(self, msg, *arg, _id: str = "", resource_type: str = ""):
         if self._emit_json:
-            self._emit_log_json("error", msg, resource_type=resource_type, _id=_id)
+            self._emit_log_json("error", msg, args=arg, resource_type=resource_type, _id=_id)
             self._exception_logged()
             return
         if resource_type or _id:
@@ -84,7 +92,7 @@ class Log:
 
     def error(self, msg, *arg, _id: str = "", resource_type: str = ""):
         if self._emit_json:
-            self._emit_log_json("error", msg, resource_type=resource_type, _id=_id)
+            self._emit_log_json("error", msg, args=arg, resource_type=resource_type, _id=_id)
             self._exception_logged()
             return
         if resource_type or _id:
@@ -94,7 +102,7 @@ class Log:
 
     def info(self, msg: str, *arg, _id: str = "", resource_type: str = "") -> None:
         if self._emit_json:
-            self._emit_log_json("info", msg, resource_type=resource_type, _id=_id)
+            self._emit_log_json("info", msg, args=arg, resource_type=resource_type, _id=_id)
             return
         if resource_type or _id:
             msg = f"[{resource_type} - {_id}] - {msg}"
@@ -102,7 +110,7 @@ class Log:
 
     def warning(self, msg, *arg, _id: str = "", resource_type: str = ""):
         if self._emit_json:
-            self._emit_log_json("warning", msg, resource_type=resource_type, _id=_id)
+            self._emit_log_json("warning", msg, args=arg, resource_type=resource_type, _id=_id)
             return
         if resource_type or _id:
             msg = f"[{resource_type} - {_id}] - {msg}"
