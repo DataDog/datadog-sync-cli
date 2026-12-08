@@ -9,7 +9,7 @@ When --filter cannot produce exact IDs for a resource type (i.e. its state key
 is not surfaced in the stored body — see extract_exact_id_filters fallback),
 --id-file may supply those IDs directly. Verified here:
 
-- host_tags, metrics_metadata and users support state-load scoping only.
+- host_tags, metrics_metadata, metric_percentiles and users support state-load scoping only.
 - id_payload scoped to --resources feeds _state_exact_ids when the filter
   path returns None.
 - id_payload types outside --resources do not widen the load.
@@ -34,10 +34,11 @@ class TestIdFileSupportedTypesAllowlist:
 
         assert "host_tags" in _ID_FILE_STATE_LOAD_SUPPORTED_TYPES
 
-    def test_metrics_metadata_in_state_load_allowlist(self):
+    @pytest.mark.parametrize("resource_type", ["metrics_metadata", "metric_percentiles"])
+    def test_metric_types_in_state_load_allowlist(self, resource_type):
         from datadog_sync.utils.configuration import _ID_FILE_STATE_LOAD_SUPPORTED_TYPES
 
-        assert "metrics_metadata" in _ID_FILE_STATE_LOAD_SUPPORTED_TYPES
+        assert resource_type in _ID_FILE_STATE_LOAD_SUPPORTED_TYPES
 
     def test_host_tags_NOT_in_import_allowlist(self):
         """host_tags has no working get_resources_by_ids fan-out (its
@@ -112,13 +113,14 @@ class TestParseIdFileAcceptsNewTypes:
         result = _parse_id_file(str(payload_path), logging.getLogger("test"))
         assert result == {"host_tags": ["host-a", "host-b"]}
 
-    def test_metrics_metadata_accepted(self, tmp_path):
+    @pytest.mark.parametrize("resource_type", ["metrics_metadata", "metric_percentiles"])
+    def test_metric_types_accepted(self, tmp_path, resource_type):
         from datadog_sync.utils.configuration import _parse_id_file
         import logging
 
-        payload_path = _write_payload(tmp_path, {"metrics_metadata": ["metric.a", "metric.b"]})
+        payload_path = _write_payload(tmp_path, {resource_type: ["metric.a", "metric.b"]})
         result = _parse_id_file(str(payload_path), logging.getLogger("test"))
-        assert result == {"metrics_metadata": ["metric.a", "metric.b"]}
+        assert result == {resource_type: ["metric.a", "metric.b"]}
 
     def test_mixed_types_all_supported(self, tmp_path):
         from datadog_sync.utils.configuration import _parse_id_file
@@ -232,6 +234,57 @@ def test_users_id_file_requires_minimize_reads_and_cleanup_keeps_full_type(tmp_p
     assert cleanup_cfg.state._exact_ids is None
     assert cleanup_cfg.state._resource_types == ["users"]
     assert cleanup_cfg.state.source["users"] == cfg.state.source["users"]
+
+
+def test_metric_percentiles_id_file_scopes_state_load_and_dump(tmp_path, mock_config):
+    from datadog_sync.constants import Command, Origin
+    from datadog_sync.model.metric_percentiles import MetricPercentiles
+    from datadog_sync.utils.configuration import _ID_FILE_IMPORT_SUPPORTED_TYPES, build_config
+    from datadog_sync.utils.storage._base_storage import StorageData
+    from datadog_sync.utils.storage.local_file import LocalFile
+
+    resource_type = "metric_percentiles"
+    assert resource_type not in _ID_FILE_IMPORT_SUPPORTED_TYPES
+    ids = ["metric.a", "metric.b", "metric.missing"]
+    data = StorageData()
+    model = MetricPercentiles(mock_config)
+    for metric in ("metric.a", "metric.b", "metric.unrelated"):
+        key, body = asyncio.run(model.import_resource(resource={"metric_name": metric, "include_percentiles": True}))
+        assert key == metric
+        data.source[resource_type][key] = body
+        data.destination[resource_type][key] = {**body, "include_percentiles": False}
+    src, dst = tmp_path / "source", tmp_path / "destination"
+    backend = LocalFile(str(src), str(dst), resource_per_file=True)
+    backend.put(Origin.ALL, data)
+    unrelated_before = {base: (base / "metric_percentiles.metric.unrelated.json").read_bytes() for base in (src, dst)}
+    payload = _write_payload(tmp_path, {resource_type: ids, "monitors": ["outside-scope"]})
+
+    with patch.object(LocalFile, "get_single", autospec=True, side_effect=LocalFile.get_single) as single, patch.object(
+        LocalFile, "get", side_effect=AssertionError("must not load full state")
+    ), patch.object(LocalFile, "delete") as delete, patch("builtins.open", wraps=open) as file_io:
+        cfg = build_config(
+            Command.SYNC,
+            resources=resource_type,
+            resource_per_file=True,
+            minimize_reads=True,
+            id_file=str(payload),
+            source_resources_path=str(src),
+            destination_resources_path=str(dst),
+            cleanup="false",
+        )
+        assert cfg.state._exact_ids == {resource_type: ids}
+        assert set(cfg.state.source[resource_type]) == {"metric.a", "metric.b"}
+        assert set(cfg.state.destination[resource_type]) == {"metric.a", "metric.b"}
+        cfg.state.dump_state()
+
+    assert [(c.args[1], c.args[2]) for c in single.call_args_list] == [(resource_type, metric) for metric in ids]
+    written = {Path(c.args[0]) for c in file_io.call_args_list if len(c.args) > 1 and "w" in c.args[1]}
+    assert written == {base / f"metric_percentiles.{metric}.json" for base in (src, dst) for metric in ids[:2]}
+    delete.assert_not_called()
+    assert all(
+        (base / "metric_percentiles.metric.unrelated.json").read_bytes() == body
+        for base, body in unrelated_before.items()
+    )
 
 
 def _batch_user(index, *, destination=False):
