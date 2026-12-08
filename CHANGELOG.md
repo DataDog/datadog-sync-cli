@@ -1,5 +1,14 @@
 # Changelog
 
+## 7.0.6 / 2026-12-08
+
+### Fixed
+* Format positional arguments in JSON log messages by @nathantournant in https://github.com/DataDog/datadog-sync-cli/pull/763
+* Scope metric_percentiles state loads with --id-file by @nathantournant in https://github.com/DataDog/datadog-sync-cli/pull/762
+
+
+**Full Changelog**: https://github.com/DataDog/datadog-sync-cli/compare/7.0.5...7.0.6
+
 ## 7.0.5 / 2026-12-07
 
 ### Fixed
