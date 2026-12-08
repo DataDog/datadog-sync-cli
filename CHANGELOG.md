@@ -1,5 +1,13 @@
 # Changelog
 
+## 7.0.7 / 2026-12-08
+
+### Fixed
+* Preserve simple-alert settings for grouped formula monitor variables by @riyazsh in https://github.com/DataDog/datadog-sync-cli/pull/765
+
+
+**Full Changelog**: https://github.com/DataDog/datadog-sync-cli/compare/7.0.6...7.0.7
+
 ## 7.0.6 / 2026-12-08
 
 ### Fixed
