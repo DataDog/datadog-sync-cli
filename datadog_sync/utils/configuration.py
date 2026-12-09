@@ -283,6 +283,7 @@ _ID_FILE_STATE_LOAD_SUPPORTED_TYPES = frozenset(
         "host_tags",
         "metrics_metadata",
         "metric_percentiles",
+        "logs_restriction_queries",
         "dashboards",
         "users",
     }
@@ -304,6 +305,9 @@ key is derivable from the ID (matches storage.get_single's key construction).
 - metric_percentiles: state key is metric name; import_resource returns
   (metric_name, resource). Storage layout: resources/source/metric_percentiles.
   <metric_name>.json. No full-population mapping is required during sync.
+- logs_restriction_queries: state key is the source query ID; import_resource
+  returns (query_id, resource). Storage layout: resources/source/
+  logs_restriction_queries.<query_id>.json. No full-population mapping is required.
 - dashboards: state key is the dashboard id (e.g. abc-def-ghi). Storage
   layout: resources/source/dashboards.<id>.json. ID-derivable, so
   State.get_by_ids constructs the correct key. Added alongside the import
