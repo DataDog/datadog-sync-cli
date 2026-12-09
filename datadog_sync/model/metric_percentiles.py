@@ -160,6 +160,8 @@ class MetricPercentiles(BaseResource):
         # that isn't percentile-configurable) by putting them in "unsuccessful"
         # instead of raising. Without this check that no-op reads as a success.
         if _id in (resp or {}).get("unsuccessful", []):
+            if await self._destination_matches_percentiles(_id, bool(resource.get("include_percentiles"))):
+                return _id, resource
             raise SkipResource(
                 _id,
                 self.resource_type,
@@ -171,6 +173,28 @@ class MetricPercentiles(BaseResource):
             )
 
         return _id, resource
+
+    async def _destination_matches_percentiles(self, metric_name: str, include_percentiles: bool) -> bool:
+        """Confirm the requested value through filtered metric membership, not optional response attributes."""
+        cursor = None
+        while True:
+            params = {
+                "filter[metrics.id]": metric_name,
+                "filter[metric_type]": "distribution",
+                "filter[include_percentiles]": "true" if include_percentiles else "false",
+                "window[seconds]": _WINDOW_SECONDS_14D,
+                "page[size]": _PAGE_SIZE,
+            }
+            if cursor is not None:
+                params["page[cursor]"] = cursor
+
+            resp = await self.config.destination_client.get(self.metrics_list_path, params=params)
+            if any(item.get("type") == "metrics" and item.get("id") == metric_name for item in resp["data"]):
+                return True
+
+            cursor = ((resp.get("meta") or {}).get("pagination") or {}).get("next_cursor")
+            if not cursor:
+                return False
 
     async def delete_resource(self, _id: str) -> None:
         pass
