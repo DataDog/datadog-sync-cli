@@ -18,6 +18,7 @@ from click import UsageError, confirm
 from pprint import pformat
 
 from datadog_sync.constants import LOGGER_NAME, TRUE, FALSE, FORCE, Command, Origin, Status
+from datadog_sync.model.roles import BUILTIN_ROLE_NAMES
 from datadog_sync.utils.resource_utils import (
     CustomClientHTTPError,
     FilteredResource,
@@ -1386,14 +1387,48 @@ class ResourcesHandler:
                 r_class.resource_config.async_lock.release()
 
     async def _map_existing_resources(self, resource_types: Set[str]) -> None:
+        started = time.perf_counter()
         self._role_mapping_error = None
-        await self.worker.init_workers(self._map_existing_resources_cb, None, len(resource_types))
-        for resource_type in resource_types:
-            self.worker.work_queue.put_nowait(resource_type)
-        await self.worker.schedule_workers()
-        # Workers swallow callback exceptions; an unsafe role map must still abort sync/diffs.
-        if self._role_mapping_error is not None:
-            raise self._role_mapping_error
+        mapping_types = {
+            rt for rt in resource_types if not self.config.resources[rt].resource_config.skip_resource_mapping
+        }
+        if self._dependency_graph is not None and mapping_types & {"roles", "users"}:
+            nodes = set(self._dependency_graph)
+            for deps in self._dependency_graph.values():
+                nodes.update(deps)
+            for rt in {"roles", "users"} & mapping_types:
+                source = self.config.state.source[rt]
+                destination = self.config.state.destination[rt]
+                # Updates use state; only built-ins not skipped by run_sorter need live permissions.
+                if not any(
+                    node_type == rt
+                    and _id in source
+                    and (
+                        _id not in destination
+                        or (
+                            rt == "roles"
+                            and source[_id].get("attributes", {}).get("name") in BUILTIN_ROLE_NAMES
+                            and (not self.config.state._minimize_reads or rt in self.config.resources_arg)
+                        )
+                    )
+                    for node_type, _id in nodes
+                ):
+                    mapping_types.remove(rt)
+        try:
+            await self.worker.init_workers(self._map_existing_resources_cb, None, len(mapping_types))
+            for resource_type in mapping_types:
+                self.worker.work_queue.put_nowait(resource_type)
+            await self.worker.schedule_workers()
+            # Workers swallow callback exceptions; an unsafe role map must still abort sync/diffs.
+            if self._role_mapping_error is not None:
+                raise self._role_mapping_error
+        finally:
+            _timing_log.info(
+                "sync-cli-timing phase=map_existing types=%d wall_ms=%d skipped=%s",
+                len(resource_types),
+                int((time.perf_counter() - started) * 1000),
+                not mapping_types,
+            )
 
     async def _map_existing_resources_cb(self, resource_type: str) -> None:
         try:

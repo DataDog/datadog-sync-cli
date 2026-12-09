@@ -116,6 +116,9 @@ def setup_handler(config, pages, state_present=False, unchanged=False):
 def test_handler_blocks_incomplete_role_map_through_real_workers(mock_config, kind, state_present, command):
     async def scenario():
         handler, roles = setup_handler(mock_config, [] if kind == "callback" else incomplete_pages(kind), state_present)
+        if state_present:
+            # Built-in reconciliation still needs the live map even when destination state exists.
+            mock_config.state.source["roles"]["source-role"]["attributes"]["name"] = "Datadog Admin Role"
         if kind == "callback":
             roles.map_existing_resources = AsyncMock(side_effect=RuntimeError("role map failed"))
         handler._diffs_worker_cb = AsyncMock()
@@ -141,22 +144,29 @@ def test_handler_blocks_incomplete_role_map_through_real_workers(mock_config, ki
                 roles.map_existing_resources.assert_awaited_once()
             else:
                 assert isinstance(failure, CustomClientHTTPError)
-                assert failure.status_code == {
-                    "first401": 401,
-                    "late401": 401,
-                    "isolate401": 401,
-                    "skip500": 500,
-                }[kind]
+                assert (
+                    failure.status_code
+                    == {
+                        "first401": 401,
+                        "late401": 401,
+                        "isolate401": 401,
+                        "skip500": 500,
+                    }[kind]
+                )
                 mock_config.destination_client.get.assert_awaited()
+
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("state_present,unchanged,existing,posts,patches", [
-    (True, False, True, 0, 1),
-    (True, True, True, 0, 0),
-    (False, True, True, 0, 0),
-    (False, False, False, 1, 0),
-])
+@pytest.mark.parametrize(
+    "state_present,unchanged,existing,posts,patches",
+    [
+        (True, False, True, 0, 1),
+        (True, True, True, 0, 0),
+        (False, True, True, 0, 0),
+        (False, False, False, 1, 0),
+    ],
+)
 def test_handler_complete_map_preserves_state_branches(mock_config, state_present, unchanged, existing, posts, patches):
     async def scenario():
         rows = [role("Omitted role")] if existing else []
@@ -168,6 +178,7 @@ def test_handler_complete_map_preserves_state_branches(mock_config, state_presen
         assert mock_config.destination_client.patch.await_count == patches
         assert "source-role" in mock_config.state.destination["roles"]
         roles._pre_apply_hook.assert_awaited_once()
+
     asyncio.run(scenario())
 
 
@@ -196,6 +207,7 @@ def test_unrelated_map_callback_failure_remains_legacy(mock_config):
         await handler.init_async()
         await handler._map_existing_resources({"other"})
         roles.map_existing_resources.assert_awaited_once()
+
     asyncio.run(scenario())
 
 
@@ -242,6 +254,7 @@ def test_role_mapping_gate_resets_after_failure(mock_config):
         mock_config.destination_client.get = AsyncMock(return_value=page([]))
         await handler._map_existing_resources({"roles"})
         assert roles._existing_resources_map == {}
+
     asyncio.run(scenario())
 
 
