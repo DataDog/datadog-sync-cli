@@ -5,7 +5,7 @@
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, call
 
 import pytest
 
@@ -39,7 +39,7 @@ def metric_percentiles(mock_config):
 
 
 def _metric_data(*names: str):
-    return [{"id": name, "type": "metric"} for name in names]
+    return [{"id": name, "type": "metrics"} for name in names]
 
 
 def test_get_resources_two_calls_merge_enabled_and_disabled(metric_percentiles):
@@ -241,11 +241,10 @@ def test_update_resource_metric_not_found_patch_raises_skip(metric_percentiles):
 def test_update_resource_destination_reports_unsuccessful_raises_skip(metric_percentiles):
     # The bulk toggle endpoint returns 200 even when it declines to touch a metric
     # (e.g. its summary_aggr source isn't percentile-configurable) - it reports the
-    # rejection in "unsuccessful" instead of raising. A no-op like that must not be
-    # reported as a successful sync. The probe above already confirmed the metric
-    # exists, so this is a genuine not-configurable skip that cannot be repaired.
+    # rejection in "unsuccessful" instead of raising. Without confirmation that
+    # the requested state already exists, the rejection must remain a typed skip.
     client = metric_percentiles.config.destination_client
-    client.get = AsyncMock(return_value={"type": "distribution"})
+    client.get = AsyncMock(side_effect=[{"type": "distribution"}, {"data": []}])
     client.patch = AsyncMock(return_value={"updated": [], "unsuccessful": ["custom.metric"]})
 
     with pytest.raises(SkipResource) as exc_info:
@@ -262,8 +261,148 @@ def test_update_resource_destination_reports_unsuccessful_raises_skip(metric_per
         "metric_name": "custom.metric",
         "operation": "percentiles_enable",
     }
-    client.get.assert_awaited_once_with("/api/v1/metrics/custom.metric")
+    assert client.get.await_args_list[0] == call("/api/v1/metrics/custom.metric")
+    assert client.get.await_args_list[1].args == ("/api/v2/metrics",)
     client.patch.assert_awaited_once()
+
+
+@pytest.mark.parametrize("include_percentiles", [False, True])
+@pytest.mark.parametrize("action", ["create", "update"])
+def test_declined_toggle_records_api_confirmed_matching_state(metric_percentiles, include_percentiles, action):
+    client = metric_percentiles.config.destination_client
+    client.get = AsyncMock(side_effect=[{"type": None}, {"data": _metric_data("product.usage.bytes")}])
+    client.patch = AsyncMock(return_value={"updated": [], "unsuccessful": ["product.usage.bytes"]})
+    resource = {"metric": "product.usage.bytes", "include_percentiles": include_percentiles}
+
+    _run(getattr(metric_percentiles, f"_{action}_resource")("product.usage.bytes", resource))
+
+    assert metric_percentiles.config.state.destination["metric_percentiles"]["product.usage.bytes"] == resource
+    client.get.assert_has_awaits(
+        [
+            call("/api/v1/metrics/product.usage.bytes"),
+            call(
+                "/api/v2/metrics",
+                params={
+                    "filter[metrics.id]": "product.usage.bytes",
+                    "filter[metric_type]": "distribution",
+                    "filter[include_percentiles]": "true" if include_percentiles else "false",
+                    "window[seconds]": 14 * 86400,
+                    "page[size]": 10000,
+                },
+            ),
+        ]
+    )
+    assert client.get.await_count == 2
+    client.patch.assert_awaited_once_with(
+        "/metric/distribution/summary_aggr/percentiles/" + ("enable" if include_percentiles else "disable"),
+        {"metric_names": ["product.usage.bytes"]},
+    )
+
+
+@pytest.mark.parametrize("include_percentiles", [False, True])
+@pytest.mark.parametrize(
+    "data",
+    [
+        [],
+        [{"id": "product.usage.bytes.extra", "type": "metrics"}],
+        [{"id": "PRODUCT.USAGE.BYTES", "type": "metrics"}],
+        [{"id": "product.usage.bytes", "type": "manage_tags"}],
+        [{"id": "product.usage.bytes", "attributes": {}}],
+    ],
+)
+def test_declined_toggle_without_exact_metric_confirmation_does_not_record_state(
+    metric_percentiles, include_percentiles, data
+):
+    client = metric_percentiles.config.destination_client
+    client.get = AsyncMock(side_effect=[{"type": "distribution"}, {"data": data}])
+    client.patch = AsyncMock(return_value={"updated": [], "unsuccessful": ["product.usage.bytes"]})
+    resource = {"metric": "product.usage.bytes", "include_percentiles": include_percentiles}
+
+    with pytest.raises(SkipResource) as exc_info:
+        _run(metric_percentiles._create_resource("product.usage.bytes", resource))
+
+    assert exc_info.value.failure_class == FAILURE_CLASS_DESTINATION_METRIC_NOT_CONFIGURABLE
+    assert "product.usage.bytes" not in metric_percentiles.config.state.destination["metric_percentiles"]
+    assert client.get.await_args_list[1].kwargs["params"]["filter[include_percentiles]"] == (
+        "true" if include_percentiles else "false"
+    )
+
+
+def test_declined_toggle_confirmation_follows_cursor(metric_percentiles):
+    client = metric_percentiles.config.destination_client
+    client.get = AsyncMock(
+        side_effect=[
+            {"type": "distribution"},
+            {
+                "data": _metric_data("product.usage.bytes.extra"),
+                "meta": {"pagination": {"next_cursor": "next-page"}},
+            },
+            {"data": _metric_data("product.usage.bytes")},
+        ]
+    )
+    client.patch = AsyncMock(return_value={"unsuccessful": ["product.usage.bytes"]})
+    resource = {"metric": "product.usage.bytes", "include_percentiles": False}
+
+    assert _run(metric_percentiles.update_resource("product.usage.bytes", resource)) == (
+        "product.usage.bytes",
+        resource,
+    )
+
+    assert "page[cursor]" not in client.get.await_args_list[1].kwargs["params"]
+    assert client.get.await_args_list[2].kwargs["params"]["page[cursor]"] == "next-page"
+
+
+@pytest.mark.parametrize("status", [403, 410, 429, 500])
+def test_declined_toggle_confirmation_error_does_not_overwrite_state(metric_percentiles, status):
+    client = metric_percentiles.config.destination_client
+    client.get = AsyncMock(side_effect=[{"type": "distribution"}, _http_error(status)])
+    client.patch = AsyncMock(return_value={"unsuccessful": ["product.usage.bytes"]})
+    previous = {"metric": "product.usage.bytes", "include_percentiles": True}
+    metric_percentiles.config.state.destination["metric_percentiles"]["product.usage.bytes"] = previous.copy()
+
+    with pytest.raises(CustomClientHTTPError) as exc_info:
+        _run(
+            metric_percentiles._update_resource(
+                "product.usage.bytes", {"metric": "product.usage.bytes", "include_percentiles": False}
+            )
+        )
+
+    assert exc_info.value.status_code == status
+    assert metric_percentiles.config.state.destination["metric_percentiles"]["product.usage.bytes"] == previous
+
+
+@pytest.mark.parametrize("include_percentiles", [False, True])
+def test_declined_mismatched_toggle_preserves_previous_state(metric_percentiles, include_percentiles):
+    client = metric_percentiles.config.destination_client
+    client.get = AsyncMock(side_effect=[{"type": "distribution"}, {"data": []}])
+    client.patch = AsyncMock(return_value={"unsuccessful": ["product.usage.bytes"]})
+    previous = {"metric": "product.usage.bytes", "include_percentiles": not include_percentiles}
+    metric_percentiles.config.state.destination["metric_percentiles"]["product.usage.bytes"] = previous.copy()
+
+    with pytest.raises(SkipResource) as exc_info:
+        _run(
+            metric_percentiles._update_resource(
+                "product.usage.bytes", {"metric": "product.usage.bytes", "include_percentiles": include_percentiles}
+            )
+        )
+
+    assert exc_info.value.failure_class == FAILURE_CLASS_DESTINATION_METRIC_NOT_CONFIGURABLE
+    assert metric_percentiles.config.state.destination["metric_percentiles"]["product.usage.bytes"] == previous
+
+
+def test_declined_toggle_malformed_confirmation_does_not_record_state(metric_percentiles):
+    client = metric_percentiles.config.destination_client
+    client.get = AsyncMock(side_effect=[{"type": None}, {}])
+    client.patch = AsyncMock(return_value={"unsuccessful": ["product.usage.bytes"]})
+
+    with pytest.raises(KeyError, match="data"):
+        _run(
+            metric_percentiles._create_resource(
+                "product.usage.bytes", {"metric": "product.usage.bytes", "include_percentiles": False}
+            )
+        )
+
+    assert "product.usage.bytes" not in metric_percentiles.config.state.destination["metric_percentiles"]
 
 
 def test_update_resource_destination_reports_other_metric_unsuccessful_does_not_raise(metric_percentiles):

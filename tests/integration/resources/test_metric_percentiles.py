@@ -18,7 +18,10 @@ from tests.integration.helpers import (
     save_source_resources,
 )
 from datadog_sync.cli import cli
-from datadog_sync.models import MetricPercentiles
+from datadog_sync.model.metric_percentiles import (
+    FAILURE_CLASS_DESTINATION_METRIC_NOT_CONFIGURABLE,
+    MetricPercentiles,
+)
 
 
 class TestMetricPercentilesResources(BaseResourcesTestClass):
@@ -213,11 +216,31 @@ class TestMetricPercentilesResources(BaseResourcesTestClass):
         assert caplog.text
         assert 0 == ret.exit_code
 
-        ret = runner.invoke(cli, sync_cmd)
+        ret = runner.invoke(cli, ["--json", *sync_cmd])
         assert 0 == ret.exit_code
+        outcomes = [
+            event
+            for line in ret.stdout.splitlines()
+            if (event := json.loads(line)).get("type") == "outcome" and event.get("resource_type") == self.resource_type
+        ]
+        assert outcomes
+        assert not any(event["status"] == "failure" for event in outcomes)
+        declined_ids = {
+            event["id"]
+            for event in outcomes
+            if event["status"] == "skipped"
+            and event.get("failure_class") == FAILURE_CLASS_DESTINATION_METRIC_NOT_CONFIGURABLE
+        }
 
         caplog.clear()
         ret = runner.invoke(cli, diffs_cmd)
         assert 0 == ret.exit_code
         assert "to be deleted" not in caplog.text
-        assert "diff:" not in caplog.text
+        source_resources, destination_resources = open_resources(self.resource_type)
+        unreconciled_ids = {
+            metric_name
+            for metric_name, resource in source_resources.items()
+            if destination_resources.get(metric_name) != resource
+        }
+        assert unreconciled_ids == declined_ids
+        assert destination_resources.keys() <= source_resources.keys()
