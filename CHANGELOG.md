@@ -1,5 +1,18 @@
 # Changelog
 
+## 7.0.8 / 2026-12-10
+
+### Fixed
+* Recognize already-matching metric percentile settings after declined toggles by @riyazsh in https://github.com/DataDog/datadog-sync-cli/pull/771
+* Scope logs_restriction_queries state loads with --id-file by @nathantournant in https://github.com/DataDog/datadog-sync-cli/pull/768
+* Scope logs_indexes state loads with --id-file by @nathantournant in https://github.com/DataDog/datadog-sync-cli/pull/769
+### Changed
+* Skip destination role and user listings that a sync run does not need by @nathantournant in https://github.com/DataDog/datadog-sync-cli/pull/767
+* Look up destination roles by name and retry failing pages without shrinking them by @nathantournant in https://github.com/DataDog/datadog-sync-cli/pull/770
+
+
+**Full Changelog**: https://github.com/DataDog/datadog-sync-cli/compare/7.0.7...7.0.8
+
 ## 7.0.7 / 2026-12-08
 
 ### Fixed
