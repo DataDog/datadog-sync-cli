@@ -9,7 +9,8 @@ When --filter cannot produce exact IDs for a resource type (i.e. its state key
 is not surfaced in the stored body — see extract_exact_id_filters fallback),
 --id-file may supply those IDs directly. Verified here:
 
-- host_tags, metrics_metadata, metric_percentiles, logs_indexes, logs_restriction_queries and users support state-load scoping only.
+- host_tags, metrics_metadata, metric_percentiles, logs_indexes,
+  logs_restriction_queries and users support state-load scoping only.
 - id_payload scoped to --resources feeds _state_exact_ids when the filter
   path returns None.
 - id_payload types outside --resources do not widen the load.
@@ -34,7 +35,9 @@ class TestIdFileSupportedTypesAllowlist:
 
         assert "host_tags" in _ID_FILE_STATE_LOAD_SUPPORTED_TYPES
 
-    @pytest.mark.parametrize("resource_type", ["metrics_metadata", "metric_percentiles", "logs_indexes", "logs_restriction_queries"])
+    @pytest.mark.parametrize(
+        "resource_type", ["metrics_metadata", "metric_percentiles", "logs_indexes", "logs_restriction_queries"]
+    )
     def test_state_only_types_in_state_load_allowlist(self, resource_type):
         from datadog_sync.utils.configuration import _ID_FILE_STATE_LOAD_SUPPORTED_TYPES
 
@@ -113,7 +116,9 @@ class TestParseIdFileAcceptsNewTypes:
         result = _parse_id_file(str(payload_path), logging.getLogger("test"))
         assert result == {"host_tags": ["host-a", "host-b"]}
 
-    @pytest.mark.parametrize("resource_type", ["metrics_metadata", "metric_percentiles", "logs_indexes", "logs_restriction_queries"])
+    @pytest.mark.parametrize(
+        "resource_type", ["metrics_metadata", "metric_percentiles", "logs_indexes", "logs_restriction_queries"]
+    )
     def test_state_only_types_accepted(self, tmp_path, resource_type):
         from datadog_sync.utils.configuration import _parse_id_file
         import logging
