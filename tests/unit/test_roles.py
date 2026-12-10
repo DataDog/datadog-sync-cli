@@ -24,6 +24,7 @@ def _make_roles():
     mock_config = MagicMock()
     mock_config.state = MagicMock()
     mock_config.allow_partial_permissions_roles = []
+    mock_config.destination_client.paginated_request.return_value = AsyncMock(return_value=[])
     return Roles(mock_config)
 
 

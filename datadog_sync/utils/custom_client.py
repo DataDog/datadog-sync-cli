@@ -9,6 +9,7 @@ import ssl
 import time
 import logging
 import platform
+import random
 from dataclasses import dataclass
 from typing import Awaitable, Dict, List, Optional, Callable
 from urllib.parse import urlparse
@@ -33,6 +34,7 @@ _OVERLOAD_STATUSES = frozenset({502, 503, 504, 512})
 # observed proxy queue drain time on the destination monitor API during the
 # HAMR-392 storm (see PR body).
 _OVERLOAD_BACKOFF_SCHEDULE = (30, 60, 120)
+_PAGINATION_BACKOFF_SCHEDULE = (5, 15, 30, 60)
 
 
 def _overload_sleep_duration(retry_count: int, retry_after_hdr: Optional[str]) -> int:
@@ -278,6 +280,11 @@ class CustomClient:
         async def wrapper(*args, **kwargs):
             pagination_config = kwargs.pop("pagination_config", self.default_pagination)
             require_complete = kwargs.pop("require_complete", False)
+            # Some endpoints do the same server-side work at every page size.
+            halve_on_5xx = kwargs.pop("halve_on_5xx", True)
+            page_retry_deadline = None
+            page_retry_error = None
+            page_retry_count = 0
 
             page_size = pagination_config.page_size
             page_number = pagination_config.page_number
@@ -308,8 +315,16 @@ class CustomClient:
                 kwargs["params"].update(params)
 
                 try:
-                    # call the actual awaitable function
-                    resp = await func(*args, **kwargs)
+                    # Bound retries of a failing page, not the healthy traversal of the list.
+                    if page_retry_deadline is None:
+                        resp = await func(*args, **kwargs)
+                    else:
+                        resp = await asyncio.wait_for(
+                            func(*args, **kwargs), timeout=max(0, page_retry_deadline - time.monotonic())
+                        )
+                    page_retry_deadline = None
+                    page_retry_error = None
+                    page_retry_count = 0
                     resp_len = 0
 
                     # add resources from the page to our list
@@ -339,8 +354,37 @@ class CustomClient:
                             save_idx = True
 
                     remaining = pagination_config.remaining_func(idx, resp, page_size, page_number)
-                except CustomClientHTTPError as err:
+                except (CustomClientHTTPError, asyncio.TimeoutError) as err:
+                    if isinstance(err, asyncio.TimeoutError):
+                        if page_retry_deadline is None:
+                            raise
+                        if time.monotonic() >= page_retry_deadline:
+                            raise page_retry_error from None
+                        # A socket timeout before the deadline is another retryable page failure.
+                        err = page_retry_error
                     if err.status_code >= 500:
+                        if not halve_on_5xx:
+                            if page_retry_deadline is None:
+                                # Per page: initial HTTP retries + max(retry_timeout, 270s); resets on success.
+                                page_retry_deadline = time.monotonic() + max(self.retry_timeout, 270)
+                                page_retry_error = err
+                            delay = _PAGINATION_BACKOFF_SCHEDULE[
+                                min(page_retry_count, len(_PAGINATION_BACKOFF_SCHEDULE) - 1)
+                            ]
+                            delay = random.uniform(delay * 0.8, delay * 1.2)
+                            if time.monotonic() + delay >= page_retry_deadline:
+                                raise page_retry_error
+                            log.warning(
+                                "5xx during paginated request for %s at page %s; retrying same page after %.1fs",
+                                args[0],
+                                page_number,
+                                delay,
+                            )
+                            await asyncio.sleep(delay)
+                            page_retry_count += 1
+                            remaining = 1
+                            continue
+
                         log.warning("500 error during a paginated request, attempting to isolate")
 
                         # save the index so we can come back to it after dealing with this batch

@@ -1,6 +1,7 @@
 """Only destination creates and built-in role reconciliation need live maps."""
 
 import asyncio
+import logging
 from collections import Counter
 from copy import deepcopy
 from unittest.mock import AsyncMock, MagicMock
@@ -12,6 +13,12 @@ from datadog_sync.model.roles import BUILTIN_ROLE_NAMES, Roles
 from datadog_sync.model.users import Users
 from datadog_sync.utils.custom_client import CustomClient, PaginationConfig
 from datadog_sync.utils.resources_handler import ResourcesHandler
+
+
+@pytest.fixture(autouse=True)
+def capture_timing_logs(monkeypatch):
+    # Other CLI tests can leave this logger in non-propagating JSON mode.
+    monkeypatch.setattr(logging.getLogger(LOGGER_NAME), "propagate", True)
 
 
 def role(name="Custom role", role_id="source-role", permissions=()):
@@ -244,8 +251,9 @@ def test_lazy_loaded_role_dependency_only_maps_applied_builtins(mock_config, com
     mock_config.state.ensure_resource_loaded.side_effect = load_role
     run(handler, command)
     assert ("roles", "source-role") in handler._dependency_graph[("users", "source-user")]
-    needs_live_map = role_name in BUILTIN_ROLE_NAMES and not minimize_reads
-    assert list_calls(mock_config) == ({"/api/v2/roles": 1} if needs_live_map else {})
+    needs_live_lookup = role_name in BUILTIN_ROLE_NAMES and not minimize_reads and command == "apply_resources"
+    assert list_calls(mock_config) == ({"/api/v2/roles": 1} if needs_live_lookup else {})
+    assert all("filter" in call.kwargs["params"] for call in mock_config.destination_client.get.await_args_list)
     mock_config.state.ensure_resource_loaded.assert_called_once_with("roles", "source-role")
     if minimize_reads:
         # Dependency-only roles are ID lookups, not permission-reconciliation work.
