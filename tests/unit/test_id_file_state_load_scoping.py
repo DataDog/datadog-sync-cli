@@ -9,7 +9,8 @@ When --filter cannot produce exact IDs for a resource type (i.e. its state key
 is not surfaced in the stored body — see extract_exact_id_filters fallback),
 --id-file may supply those IDs directly. Verified here:
 
-- host_tags, metrics_metadata, metric_percentiles, logs_restriction_queries and users support state-load scoping only.
+- host_tags, metrics_metadata, metric_percentiles, logs_indexes,
+  logs_restriction_queries and users support state-load scoping only.
 - id_payload scoped to --resources feeds _state_exact_ids when the filter
   path returns None.
 - id_payload types outside --resources do not widen the load.
@@ -34,7 +35,9 @@ class TestIdFileSupportedTypesAllowlist:
 
         assert "host_tags" in _ID_FILE_STATE_LOAD_SUPPORTED_TYPES
 
-    @pytest.mark.parametrize("resource_type", ["metrics_metadata", "metric_percentiles", "logs_restriction_queries"])
+    @pytest.mark.parametrize(
+        "resource_type", ["metrics_metadata", "metric_percentiles", "logs_indexes", "logs_restriction_queries"]
+    )
     def test_state_only_types_in_state_load_allowlist(self, resource_type):
         from datadog_sync.utils.configuration import _ID_FILE_STATE_LOAD_SUPPORTED_TYPES
 
@@ -113,7 +116,9 @@ class TestParseIdFileAcceptsNewTypes:
         result = _parse_id_file(str(payload_path), logging.getLogger("test"))
         assert result == {"host_tags": ["host-a", "host-b"]}
 
-    @pytest.mark.parametrize("resource_type", ["metrics_metadata", "metric_percentiles", "logs_restriction_queries"])
+    @pytest.mark.parametrize(
+        "resource_type", ["metrics_metadata", "metric_percentiles", "logs_indexes", "logs_restriction_queries"]
+    )
     def test_state_only_types_accepted(self, tmp_path, resource_type):
         from datadog_sync.utils.configuration import _parse_id_file
         import logging
@@ -341,6 +346,89 @@ def test_logs_restriction_queries_id_file_scopes_state_load_and_dump(tmp_path, m
         (base / "logs_restriction_queries.query-unrelated.json").read_bytes() == body
         for base, body in unrelated_before.items()
     )
+
+
+def test_logs_indexes_id_file_scopes_state_load_and_dump(tmp_path, mock_config):
+    from datadog_sync.constants import Command, Origin
+    from datadog_sync.model.logs_indexes import LogsIndexes
+    from datadog_sync.utils.configuration import _ID_FILE_IMPORT_SUPPORTED_TYPES, build_config
+    from datadog_sync.utils.storage._base_storage import StorageData
+    from datadog_sync.utils.storage.local_file import LocalFile
+
+    resource_type = "logs_indexes"
+    assert resource_type not in _ID_FILE_IMPORT_SUPPORTED_TYPES
+    ids = ["index-a", "index-b", "index-missing"]
+    data = StorageData()
+    model = LogsIndexes(mock_config)
+    for name in ("index-a", "index-b", "index-unrelated"):
+        key, body = asyncio.run(model.import_resource(resource={"name": name, "daily_limit": 10}))
+        assert key == name
+        data.source[resource_type][key] = body
+        data.destination[resource_type][key] = {**body, "daily_limit": 20}
+    src, dst = tmp_path / "source", tmp_path / "destination"
+    backend = LocalFile(str(src), str(dst), resource_per_file=True)
+    backend.put(Origin.ALL, data)
+    unrelated_before = {base: (base / "logs_indexes.index-unrelated.json").read_bytes() for base in (src, dst)}
+    payload = _write_payload(tmp_path, {resource_type: ids, "monitors": ["outside-scope"]})
+
+    with patch.object(LocalFile, "get_single", autospec=True, side_effect=LocalFile.get_single) as single, patch.object(
+        LocalFile, "get", side_effect=AssertionError("must not load full state")
+    ), patch.object(LocalFile, "delete") as delete, patch("builtins.open", wraps=open) as file_io:
+        cfg = build_config(
+            Command.SYNC,
+            resources=resource_type,
+            resource_per_file=True,
+            minimize_reads=True,
+            id_file=str(payload),
+            source_resources_path=str(src),
+            destination_resources_path=str(dst),
+            cleanup="false",
+        )
+        assert cfg.state._exact_ids == {resource_type: ids}
+        assert set(cfg.state.source[resource_type]) == {"index-a", "index-b"}
+        assert set(cfg.state.destination[resource_type]) == {"index-a", "index-b"}
+        cfg.state.dump_state()
+
+    assert [(c.args[1], c.args[2]) for c in single.call_args_list] == [(resource_type, name) for name in ids]
+    written = {Path(c.args[0]) for c in file_io.call_args_list if len(c.args) > 1 and "w" in c.args[1]}
+    assert written == {base / f"logs_indexes.{name}.json" for base in (src, dst) for name in ids[:2]}
+    delete.assert_not_called()
+    assert all(
+        (base / "logs_indexes.index-unrelated.json").read_bytes() == body for base, body in unrelated_before.items()
+    )
+
+
+def test_logs_indexes_api_mapping_reconciles_with_scoped_state(tmp_path):
+    from datadog_sync.constants import Command
+    from datadog_sync.utils.configuration import build_config
+
+    cfg = build_config(
+        Command.SYNC,
+        resources="logs_indexes",
+        resource_per_file=True,
+        minimize_reads=True,
+        id_file=str(_write_payload(tmp_path, {"logs_indexes": ["index-a"]})),
+        source_resources_path=str(tmp_path / "source"),
+        destination_resources_path=str(tmp_path / "destination"),
+        cleanup="false",
+    )
+    model = cfg.resources["logs_indexes"]
+    cfg.destination_client.get = AsyncMock(return_value={"indexes": [{"name": "index-a", "daily_limit": 10}]})
+    cfg.destination_client.put = AsyncMock(return_value={"name": "index-a", "daily_limit": 20})
+    cfg.destination_client.post = AsyncMock(side_effect=AssertionError("must reconcile existing index"))
+    with patch.object(
+        cfg.state,
+        "ensure_resource_type_loaded",
+        side_effect=AssertionError("must not bulk-load state"),
+    ):
+        assert cfg.state.destination["logs_indexes"] == {}
+        asyncio.run(model.map_existing_resources())
+        key, body = asyncio.run(model.create_resource("index-a", {"name": "index-a", "daily_limit": 20}))
+    cfg.destination_client.get.assert_awaited_once_with("/api/v1/logs/config/indexes")
+    cfg.destination_client.put.assert_awaited_once_with("/api/v1/logs/config/indexes/index-a", {"daily_limit": 20})
+    cfg.destination_client.post.assert_not_awaited()
+    assert key == "index-a"
+    assert body == cfg.state.destination["logs_indexes"]["index-a"] == {"name": "index-a", "daily_limit": 20}
 
 
 def _batch_user(index, *, destination=False):
