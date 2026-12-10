@@ -65,6 +65,7 @@ def test_create_resource_logs_source_id_on_error():
 
     err = CustomClientHTTPError(_FakeResp(400), message='{"detail":"boom"}')
     roles.config.destination_client = MagicMock()
+    roles.config.destination_client.paginated_request.return_value = AsyncMock(return_value=[])
     roles.config.destination_client.post = AsyncMock(side_effect=err)
 
     resource = {

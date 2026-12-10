@@ -55,6 +55,7 @@ def _make_roles(existing_map=None, destination_client=None, allow_partial=None):
     config.state.destination = defaultdict(dict)
     config.logger = MagicMock()
     config.allow_partial_permissions_roles = allow_partial or []
+    config.destination_client.paginated_request.return_value = AsyncMock(return_value=[])
     roles = Roles(config=config)
     roles._existing_resources_map = existing_map or {}
     return roles, config

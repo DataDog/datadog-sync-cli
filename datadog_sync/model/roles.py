@@ -7,12 +7,15 @@ from __future__ import annotations
 import copy
 import json
 import re
-from typing import TYPE_CHECKING, Optional, List, Dict, Tuple, cast
+import time
+from uuid import UUID
+from typing import TYPE_CHECKING, Optional, List, Dict, Set, Tuple, cast
 
 from datadog_sync.utils.base_resource import BaseResource, ResourceConfig
 from datadog_sync.utils.resource_utils import CustomClientHTTPError, check_diff, SkipResource
 
 if TYPE_CHECKING:
+    from datadog_sync.utils.configuration import Configuration
     from datadog_sync.utils.custom_client import CustomClient
 
 
@@ -46,6 +49,10 @@ class Roles(BaseResource):
     source_permissions: Dict = {}
     destination_permissions: Dict = {}
     permissions_base_path: str = "/api/v2/permissions"
+
+    def __init__(self, config: Configuration) -> None:
+        super().__init__(config)
+        self._looked_up_role_names: Set[str] = set()
 
     async def get_resources(self, client: CustomClient) -> List[Dict]:
         resp = await client.paginated_request(client.get)(self.resource_config.base_path)
@@ -81,18 +88,60 @@ class Roles(BaseResource):
         return resource["id"], resource
 
     async def map_existing_resources(self) -> None:
-        self._existing_resources_map = await self.get_destination_roles_mapping()
+        # Destination names are loaded on demand; updates use the stored destination ID.
+        pass
+
+    async def _lookup_destination_role(self, role_name: str, *, after_conflict: bool = False) -> None:
+        if after_conflict:
+            self._looked_up_role_names.discard(role_name)
+        if role_name in self._existing_resources_map or role_name in self._looked_up_role_names:
+            return
+
+        lookup_start = time.perf_counter()
+        try:
+            try:
+                UUID(role_name)
+                uuid_name = True
+            except ValueError:
+                uuid_name = False
+            # UUID filters search IDs, not names; an empty filter would walk the whole map anyway.
+            if uuid_name or not role_name:
+                roles_by_name = await self.get_destination_roles_mapping()
+            else:
+                name_filter = role_name.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
+                client = self.config.destination_client
+                roles = await client.paginated_request(client.get)(
+                    self.resource_config.base_path,
+                    params={"filter": name_filter},
+                    require_complete=True,
+                    halve_on_5xx=False,
+                )
+                # The API filter is case-insensitive and matches substrings, not exact names.
+                roles_by_name = {role["attributes"]["name"]: role for role in roles}
+                if after_conflict and role_name not in roles_by_name:
+                    roles_by_name = await self.get_destination_roles_mapping()
+            if role_name in roles_by_name:
+                self._existing_resources_map[role_name] = roles_by_name[role_name]
+            self._looked_up_role_names.add(role_name)
+        finally:
+            self.config.logger.info(
+                "sync-cli-timing phase=role_lookup wall_ms=%d", int((time.perf_counter() - lookup_start) * 1000)
+            )
 
     async def pre_apply_hook(self) -> None:
         pass
 
     async def pre_resource_action_hook(self, _id, resource: Dict) -> None:
         await self.remap_permissions(resource)
+        role_name = resource.get("attributes", {}).get("name")
+        if role_name in BUILTIN_ROLE_NAMES:
+            await self._lookup_destination_role(role_name)
         self._reconcile_builtin_role_permissions(_id, resource)
 
     async def create_resource(self, _id, resource) -> Tuple[str, Dict]:
         # this method uses role name from matching
         role_name = resource["attributes"]["name"]
+        await self._lookup_destination_role(role_name)
 
         if role_name in BUILTIN_ROLE_NAMES and role_name not in self._existing_resources_map:
             raise SkipResource(
@@ -115,8 +164,13 @@ class Roles(BaseResource):
                 try:
                     resp = await destination_client.post(self.resource_config.base_path, payload)
                     self._reconcile_persisted_permissions(_id, resource, resp["data"])
+                    self._existing_resources_map[role_name] = resp["data"]
                     return _id, resp["data"]
                 except CustomClientHTTPError as e:
+                    if e.status_code == 409:
+                        await self._lookup_destination_role(role_name, after_conflict=True)
+                        if role_name in self._existing_resources_map:
+                            break
                     if e.status_code == 400 and self.config.allow_partial_permissions_roles:
                         # Try to parse the invalid permission from the error
                         invalid_permission = self._parse_invalid_permission_from_error(str(e))
@@ -160,16 +214,17 @@ class Roles(BaseResource):
                     )
                     raise
 
-            # If we exhausted the permission-retry budget, raise an error.
-            # max_retries is a cap on distinct permission-removals (1 + len
-            # of allow_partial_permissions_roles), not an attempt count.
-            self.config.logger.error(
-                "role sync exhausted permission-retry budget (%d) for source id=%s name=%r",
-                max_retries,
-                _id,
-                role_name,
-            )
-            raise Exception(f"Exceeded maximum retries ({max_retries}) while creating role '{role_name}'")
+            else:
+                # If we exhausted the permission-retry budget, raise an error.
+                # max_retries is a cap on distinct permission-removals (1 + len
+                # of allow_partial_permissions_roles), not an attempt count.
+                self.config.logger.error(
+                    "role sync exhausted permission-retry budget (%d) for source id=%s name=%r",
+                    max_retries,
+                    _id,
+                    role_name,
+                )
+                raise Exception(f"Exceeded maximum retries ({max_retries}) while creating role '{role_name}'")
 
         # role already exists at the destination
         matching_destination_role = self._existing_resources_map[role_name]
@@ -514,7 +569,7 @@ class Roles(BaseResource):
         # Destination roles mapping
         try:
             destination_roles_resp = await destination_client.paginated_request(destination_client.get)(
-                self.resource_config.base_path, require_complete=True
+                self.resource_config.base_path, require_complete=True, halve_on_5xx=False
             )
         except CustomClientHTTPError as e:
             self.config.logger.error("error retrieving roles: %s", e)
