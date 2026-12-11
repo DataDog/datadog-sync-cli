@@ -7,7 +7,9 @@ import json
 import logging
 import os
 import time
-from typing import Dict, Optional, Set, Tuple
+import tempfile
+from pathlib import Path
+from typing import Dict, Iterable, Optional, Set, Tuple
 
 from datadog_sync.constants import (
     Origin,
@@ -218,3 +220,42 @@ class LocalFile(BaseStorage):
                 log.warning(f"invalid json or missing destination file: {dst_path}")
 
         return src_data, dst_data
+
+    def blob_size(self, key: str) -> Optional[int]:
+        try:
+            return os.path.getsize(key)
+        except FileNotFoundError:
+            return None
+
+    def put_blob(self, key: str, chunks: Iterable[bytes]) -> int:
+        parent = os.path.dirname(key)
+        os.makedirs(parent, exist_ok=True)
+        size = 0
+        with tempfile.NamedTemporaryFile(dir=parent, delete=False) as output:
+            temporary = output.name
+            try:
+                for chunk in chunks:
+                    size += output.write(chunk)
+                output.close()
+                os.replace(temporary, key)
+            finally:
+                if os.path.exists(temporary):
+                    os.unlink(temporary)
+        return size
+
+    def read_blob_range(self, key: str, start: int, end: int) -> bytes:
+        with open(key, "rb") as source:
+            source.seek(start)
+            return source.read(max(0, end - start + 1))
+
+    def read_blob(self, key: str) -> bytes:
+        return Path(key).read_bytes()
+
+    def delete_blob(self, key: str) -> None:
+        try:
+            os.unlink(key)
+        except FileNotFoundError:
+            pass
+
+    def list_blobs(self, prefix: str) -> Dict[str, int]:
+        return {str(path): path.stat().st_size for path in Path(prefix).rglob("*.bin") if path.is_file()}

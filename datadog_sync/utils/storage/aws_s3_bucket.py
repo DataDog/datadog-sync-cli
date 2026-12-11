@@ -7,7 +7,7 @@ import json
 import logging
 import time
 from collections import defaultdict
-from typing import Dict, Optional, Set, Tuple
+from typing import Dict, Iterable, Optional, Set, Tuple
 
 import boto3
 from botocore.exceptions import ClientError
@@ -300,3 +300,67 @@ class AWSS3Bucket(BaseStorage):
         dst_data = dst_obj.get(resource_id) if dst_obj else None
 
         return src_data, dst_data
+
+    def blob_size(self, key: str) -> Optional[int]:
+        try:
+            return self.client.head_object(Bucket=self.bucket_name, Key=key)["ContentLength"]
+        except ClientError as error:
+            if error.response["Error"]["Code"] in {"404", "NoSuchKey", "NotFound"}:
+                return None
+            raise
+
+    def put_blob(self, key: str, chunks: Iterable[bytes]) -> int:
+        upload = self.client.create_multipart_upload(Bucket=self.bucket_name, Key=key)["UploadId"]
+        params = {"Bucket": self.bucket_name, "Key": key, "UploadId": upload}
+        parts = []
+        size = 0
+
+        def put_part(data):
+            number = len(parts) + 1
+            response = self.client.upload_part(**params, PartNumber=number, Body=data)
+            parts.append({"PartNumber": number, "ETag": response["ETag"]})
+
+        try:
+            pending = bytearray()
+            for chunk in chunks:
+                size += len(chunk)
+                pending.extend(chunk)
+                while len(pending) >= 8 * 1024**2:
+                    put_part(bytes(pending[: 8 * 1024**2]))
+                    del pending[: 8 * 1024**2]
+            if pending or not parts:
+                put_part(bytes(pending))
+            self.client.complete_multipart_upload(**params, MultipartUpload={"Parts": parts})
+        except BaseException:
+            self.client.abort_multipart_upload(**params)
+            raise
+        return size
+
+    def read_blob_range(self, key: str, start: int, end: int) -> bytes:
+        if end < start:
+            return b""
+        response = self.client.get_object(Bucket=self.bucket_name, Key=key, Range=f"bytes={start}-{end}")
+        try:
+            return response["Body"].read()
+        finally:
+            response["Body"].close()
+
+    def read_blob(self, key: str) -> bytes:
+        response = self.client.get_object(Bucket=self.bucket_name, Key=key)
+        try:
+            return response["Body"].read()
+        finally:
+            response["Body"].close()
+
+    def delete_blob(self, key: str) -> None:
+        self.client.delete_object(Bucket=self.bucket_name, Key=key)
+
+    def list_blobs(self, prefix: str) -> Dict[str, int]:
+        result = {}
+        params = {"Bucket": self.bucket_name, "Prefix": prefix}
+        while True:
+            response = self.client.list_objects_v2(**params)
+            result.update({item["Key"]: item["Size"] for item in response.get("Contents", [])})
+            if not response.get("IsTruncated"):
+                return result
+            params["ContinuationToken"] = response["NextContinuationToken"]

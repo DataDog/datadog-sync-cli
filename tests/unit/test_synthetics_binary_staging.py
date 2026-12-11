@@ -1,0 +1,580 @@
+"""Opt-in binaries: atomic storage, bounded streaming, references and source-free apply."""
+
+import asyncio
+import base64
+import hashlib
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from datadog_sync.model.synthetics_mobile_applications_versions import SyntheticsMobileApplicationsVersions
+from datadog_sync.model.synthetics_tests import SyntheticsTests
+from datadog_sync.utils.resource_utils import SkipResource
+from datadog_sync.utils.storage.local_file import LocalFile
+from datadog_sync.utils.storage.gcs_bucket import GCSBucket
+from datadog_sync.utils.storage.aws_s3_bucket import AWSS3Bucket
+from datadog_sync.utils.storage.azure_blob_container import AzureBlobContainer
+
+
+def config(storage):
+    return SimpleNamespace(
+        stage_synthetics_binaries=True,
+        synthetics_binaries_max_bytes=10 * 1024**3,
+        state=SimpleNamespace(blob_storage=storage),
+        logger=MagicMock(),
+        source_client=AsyncMock(),
+        destination_client=AsyncMock(),
+    )
+
+
+def staging_module():
+    from datadog_sync.utils import synthetics_binaries
+
+    return synthetics_binaries
+
+
+@pytest.mark.parametrize("backend", [LocalFile, GCSBucket, AWSS3Bucket, AzureBlobContainer])
+def test_blob_api_is_implemented_for_every_backend(backend):
+    for name in ["put_blob", "blob_size", "read_blob_range", "read_blob", "delete_blob", "list_blobs"]:
+        assert callable(getattr(backend, name, None)), (backend, name)
+        assert name in backend.__dict__, (backend, name)
+
+
+def test_local_blob_roundtrip_and_atomic_failure(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    storage = LocalFile()
+    key = "resources/blobs/synthetics_tests/test.bin"
+    assert storage.blob_size(key) is None
+    assert storage.put_blob(key, iter([b"abc", b"def"])) == 6
+    assert storage.blob_size(key) == 6
+    assert storage.read_blob_range(key, 1, 3) == b"bcd"
+    assert storage.read_blob(key) == b"abcdef"
+    assert storage.list_blobs("resources/blobs/") == {key: 6}
+
+    def broken():
+        yield b"bad"
+        assert storage.read_blob(key) == b"abcdef"
+        raise ValueError("incomplete")
+
+    with pytest.raises(ValueError):
+        storage.put_blob(key, broken())
+    assert storage.read_blob(key) == b"abcdef"
+    storage.delete_blob(key)
+    storage.delete_blob(key)
+    assert storage.list_blobs("resources/blobs/") == {}
+
+
+class Response:
+    def __init__(self, chunks, length=None, failed=False):
+        self.chunks = chunks
+        self.headers = {} if length is None else {"Content-Length": str(length)}
+        self.failed = failed
+        self.status = 200
+        self.content = self
+
+    def raise_for_status(self):
+        if self.failed:
+            raise ValueError("403")
+
+    async def iter_chunked(self, size):
+        assert size <= 8 * 1024**2
+        for chunk in self.chunks:
+            if isinstance(chunk, Exception):
+                raise chunk
+            yield chunk
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        pass
+
+
+def session_for(response):
+    session = MagicMock()
+    session.get.return_value = response
+    session.__aenter__ = AsyncMock(return_value=session)
+    session.__aexit__ = AsyncMock()
+    return session
+
+
+@pytest.mark.parametrize(
+    "chunks,length,failed",
+    [([b"abc"], 4, False), ([b"error"], 5, True), ([b"abc", ValueError("network")], None, False)],
+)
+def test_failed_download_never_publishes_blob(tmp_path, monkeypatch, chunks, length, failed):
+    monkeypatch.chdir(tmp_path)
+    module = staging_module()
+    cfg = config(LocalFile())
+    stager = module.SyntheticsBinaries(cfg)
+    key = "resources/blobs/synthetics_tests/file.bin"
+    with patch.object(module.aiohttp, "ClientSession", return_value=session_for(Response(chunks, length, failed))):
+        asyncio.run(stager.stage(key, "https://download"))
+    assert cfg.state.blob_storage.blob_size(key) is None
+    cfg.logger.error.assert_called()
+
+
+def test_stage_deduplicates_and_cap_preserves_existing(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    module = staging_module()
+    storage = LocalFile()
+    cfg = config(storage)
+    cfg.synthetics_binaries_max_bytes = 4
+    storage.put_blob("resources/blobs/existing.bin", [b"old"])
+    stager = module.SyntheticsBinaries(cfg)
+    response = Response([b"new"], 3)
+    with patch.object(module.aiohttp, "ClientSession", return_value=session_for(response)) as session:
+        asyncio.run(stager.stage("resources/blobs/existing.bin", "https://download"))
+        session.assert_not_called()
+        asyncio.run(stager.stage("resources/blobs/new.bin", "https://download"))
+    assert storage.read_blob("resources/blobs/existing.bin") == b"old"
+    assert storage.blob_size("resources/blobs/new.bin") is None
+    assert "cap_exceeded" in str(cfg.logger.error.call_args_list)
+
+
+def test_prune_only_after_complete_listing(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    module = staging_module()
+    storage = LocalFile()
+    cfg = config(storage)
+    old = "resources/blobs/synthetics_mobile_applications_versions/old.bin"
+    new = "resources/blobs/synthetics_mobile_applications_versions/new.bin"
+    storage.put_blob(old, [b"old"])
+    storage.put_blob(new, [b"new"])
+    stager = module.SyntheticsBinaries(cfg)
+    stager.referenced.add(new)
+    stager.prune(authoritative=False)
+    assert storage.blob_size(old) == 3
+    stager.prune(authoritative=True)
+    assert storage.blob_size(old) is None
+    assert storage.blob_size(new) == 3
+
+
+def test_mobile_sync_uses_ranges_and_md5_without_source(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    storage = LocalFile()
+    cfg = config(storage)
+    data = b"a" * (26 * 1024**2)
+    key = "resources/blobs/synthetics_mobile_applications_versions/version.bin"
+    storage.put_blob(key, [data])
+    cfg.destination_client.post.side_effect = [
+        {
+            "file_name": "app",
+            "multipart_presigned_urls_params": {
+                "upload_id": "upload",
+                "key": "key",
+                "urls": {"1": "url1", "2": "url2", "3": "url3"},
+            },
+        },
+        {},
+    ]
+    session = MagicMock()
+    response = Response([])
+    response.headers = {"Etag": '"etag"'}
+    response.status = 200
+    response.read = AsyncMock(return_value=b"")
+    session.put.return_value = response
+    session.close = AsyncMock()
+    model = SyntheticsMobileApplicationsVersions(cfg)
+    with patch(
+        "datadog_sync.model.synthetics_mobile_applications_versions.aiohttp.ClientSession", return_value=session
+    ):
+        with patch.object(storage, "read_blob", side_effect=AssertionError("whole-file read")):
+            asyncio.run(model._create_mobile_version("version", {"application_id": "app"}))
+    parts = cfg.destination_client.post.call_args_list[0].args[1]
+    assert parts["appSize"] == len(data)
+    assert len(parts["parts"]) == 3
+    for i, call in enumerate(session.put.call_args_list):
+        chunk = data[i * 10 * 1024**2 : (i + 1) * 10 * 1024**2]
+        assert call.kwargs["data"] == chunk
+        assert call.kwargs["headers"]["content-md5"] == base64.b64encode(hashlib.md5(chunk).digest()).decode()
+    cfg.source_client.post.assert_not_called()
+    cfg.source_client.get.assert_not_called()
+
+
+@pytest.mark.parametrize("model", [SyntheticsMobileApplicationsVersions, SyntheticsTests])
+def test_missing_blob_fails_visibly_without_source(tmp_path, monkeypatch, model):
+    monkeypatch.chdir(tmp_path)
+    cfg = config(LocalFile())
+    resource = model(cfg)
+    with pytest.raises(SkipResource, match="file not staged"):
+        if model is SyntheticsTests:
+            asyncio.run(resource._replicate_files("test", {"config": {"request": {"files": [{"bucketKey": "key"}]}}}))
+        else:
+            asyncio.run(resource._create_mobile_version("version", {"application_id": "app"}))
+    cfg.source_client.post.assert_not_called()
+    cfg.source_client.get.assert_not_called()
+
+
+def test_test_files_sync_reads_storage_without_source(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    module = staging_module()
+    cfg = config(LocalFile())
+    cfg.state.blob_storage.put_blob(module.test_file_key("test", "key"), [b'"content"'])
+    payload = {"config": {"request": {"files": [{"bucketKey": "key"}]}}}
+    asyncio.run(SyntheticsTests(cfg)._replicate_files("test", payload))
+    assert payload["config"]["request"]["files"] == [{"content": "content", "size": 7}]
+    cfg.source_client.post.assert_not_called()
+    cfg.source_client.get.assert_not_called()
+
+
+@pytest.mark.parametrize("reference_type,reference_id,expected", [("latest", "app", "v2"), ("version", "v1", "v1")])
+def test_only_referenced_version_is_staged(reference_type, reference_id, expected):
+    cfg = config(MagicMock())
+    model = SyntheticsTests(cfg)
+    model.versions = [
+        {"id": "v1", "application_id": "app", "is_latest": False},
+        {"id": "v2", "application_id": "app", "is_latest": True},
+        {"id": "other", "application_id": "other", "is_latest": True},
+    ]
+    payload = {
+        "public_id": "test",
+        "monitor_id": 1,
+        "type": "mobile",
+        "options": {
+            "mobileApplication": {"applicationId": "app", "referenceId": reference_id, "referenceType": reference_type}
+        },
+    }
+    cfg.source_client.get.return_value = payload
+    with patch.object(SyntheticsMobileApplicationsVersions, "stage_version", new_callable=AsyncMock) as stage:
+        asyncio.run(model.import_resource(resource=payload))
+    assert [call.args[0] for call in stage.call_args_list] == [expected]
+
+
+def test_gcs_blob_api_and_abort():
+    storage = object.__new__(GCSBucket)
+    storage.bucket = MagicMock()
+    blob = storage.bucket.blob.return_value
+    writer = blob.open.return_value
+    assert storage.put_blob("key", [b"abc", b"def"]) == 6
+    assert [call.args[0] for call in writer.write.call_args_list] == [b"abc", b"def"]
+    writer.close.assert_called_once()
+    writer.terminate.assert_not_called()
+    storage.bucket.get_blob.return_value = SimpleNamespace(size=6)
+    assert storage.blob_size("key") == 6
+    storage.bucket.get_blob.return_value = None
+    assert storage.blob_size("missing") is None
+    blob.download_as_bytes.return_value = b"bcd"
+    assert storage.read_blob_range("key", 1, 3) == b"bcd"
+    blob.download_as_bytes.assert_called_with(start=1, end=3)
+    assert storage.read_blob("key") == b"bcd"
+    blob.download_as_bytes.assert_called_with()
+    storage.bucket.list_blobs.return_value = [SimpleNamespace(name="key", size=6)]
+    assert storage.list_blobs("prefix") == {"key": 6}
+    storage.delete_blob("key")
+    blob.delete.assert_called_once()
+    writer.reset_mock()
+    writer.write.side_effect = ValueError("write failed")
+    with pytest.raises(ValueError):
+        storage.put_blob("key", [b"bad"])
+    writer.close.assert_not_called()
+    writer.terminate.assert_called_once()
+
+
+def test_s3_blob_api_pagination_and_abort():
+    from botocore.exceptions import ClientError
+
+    storage = object.__new__(AWSS3Bucket)
+    storage.client = MagicMock()
+    storage.bucket_name = "bucket"
+    client = storage.client
+    client.create_multipart_upload.return_value = {"UploadId": "upload"}
+    client.upload_part.return_value = {"ETag": "etag"}
+    assert storage.put_blob("key", [b"a" * (8 * 1024**2), b"b"]) == 8 * 1024**2 + 1
+    assert [call.kwargs["PartNumber"] for call in client.upload_part.call_args_list] == [1, 2]
+    client.complete_multipart_upload.assert_called_once()
+    client.head_object.return_value = {"ContentLength": 10}
+    assert storage.blob_size("key") == 10
+    client.head_object.side_effect = ClientError({"Error": {"Code": "404"}}, "HeadObject")
+    assert storage.blob_size("missing") is None
+    client.get_object.return_value["Body"].read.return_value = b"bcd"
+    assert storage.read_blob_range("key", 1, 3) == b"bcd"
+    client.get_object.assert_called_with(Bucket="bucket", Key="key", Range="bytes=1-3")
+    assert storage.read_blob("key") == b"bcd"
+    client.get_object.assert_called_with(Bucket="bucket", Key="key")
+    client.list_objects_v2.side_effect = [
+        {"Contents": [{"Key": "one", "Size": 1}], "IsTruncated": True, "NextContinuationToken": "next"},
+        {"Contents": [{"Key": "two", "Size": 2}]},
+    ]
+    assert storage.list_blobs("prefix") == {"one": 1, "two": 2}
+    client.list_objects_v2.assert_called_with(Bucket="bucket", Prefix="prefix", ContinuationToken="next")
+    storage.delete_blob("key")
+    client.delete_object.assert_called_with(Bucket="bucket", Key="key")
+    client.complete_multipart_upload.reset_mock()
+    client.upload_part.side_effect = ValueError("upload failed")
+    with pytest.raises(ValueError):
+        storage.put_blob("key", [b"bad"])
+    client.complete_multipart_upload.assert_not_called()
+    client.abort_multipart_upload.assert_called_once()
+
+
+def test_azure_blob_api_and_no_commit_on_failure():
+    from azure.core.exceptions import ResourceNotFoundError
+
+    storage = object.__new__(AzureBlobContainer)
+    storage.container_client = MagicMock()
+    client = storage.container_client
+    blob = client.get_blob_client.return_value
+    assert storage.put_blob("key", [b"abc", b"def"]) == 6
+    assert [call.kwargs["data"] for call in blob.stage_block.call_args_list] == [b"abc", b"def"]
+    blob.commit_block_list.assert_called_once()
+    blob.get_blob_properties.return_value.size = 6
+    assert storage.blob_size("key") == 6
+    blob.get_blob_properties.side_effect = ResourceNotFoundError()
+    assert storage.blob_size("missing") is None
+    client.download_blob.return_value.readall.return_value = b"bcd"
+    assert storage.read_blob_range("key", 1, 3) == b"bcd"
+    client.download_blob.assert_called_with("key", offset=1, length=3)
+    assert storage.read_blob("key") == b"bcd"
+    client.download_blob.assert_called_with("key")
+    client.list_blobs.return_value = [SimpleNamespace(name="key", size=6)]
+    assert storage.list_blobs("prefix") == {"key": 6}
+    storage.delete_blob("key")
+    client.delete_blob.assert_called_with("key")
+    blob.commit_block_list.reset_mock()
+    blob.stage_block.side_effect = ValueError("upload failed")
+    with pytest.raises(ValueError):
+        storage.put_blob("key", [b"bad"])
+    blob.commit_block_list.assert_not_called()
+
+
+def test_streaming_bridge_success_and_deduplication(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    module = staging_module()
+    cfg = config(LocalFile())
+    key = module.mobile_version_key("version")
+    stager = module.SyntheticsBinaries(cfg)
+    with patch.object(
+        module.aiohttp, "ClientSession", return_value=session_for(Response([b"abc", b"def"], 6))
+    ) as client:
+
+        async def run():
+            await asyncio.gather(stager.stage(key, "https://download"), stager.stage(key, "https://download"))
+
+        asyncio.run(asyncio.wait_for(run(), timeout=5))
+    assert cfg.state.blob_storage.read_blob(key) == b"abcdef"
+    assert client.call_count == 1
+    cfg.logger.error.assert_not_called()
+
+
+def test_writer_failure_unblocks_full_queue():
+    module = staging_module()
+    storage = MagicMock()
+    storage.put_blob.side_effect = ValueError("backend unavailable")
+    stager = module.SyntheticsBinaries(config(storage))
+
+    async def run():
+        with pytest.raises(ValueError, match="backend unavailable"):
+            await asyncio.wait_for(stager._stream("key", Response([b"a"] * 20), None, 100), timeout=5)
+
+    asyncio.run(run())
+
+
+def test_unknown_length_cap_never_publishes(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    module = staging_module()
+    cfg = config(LocalFile())
+    cfg.synthetics_binaries_max_bytes = 3
+    key = module.mobile_version_key("version")
+    with patch.object(module.aiohttp, "ClientSession", return_value=session_for(Response([b"abc", b"d"]))):
+        asyncio.run(module.SyntheticsBinaries(cfg).stage(key, "https://download"))
+    assert cfg.state.blob_storage.blob_size(key) is None
+    assert "cap_exceeded" in str(cfg.logger.error.call_args_list)
+
+
+def test_prune_listing_failure_deletes_nothing():
+    module = staging_module()
+    storage = MagicMock()
+    storage.list_blobs.side_effect = ValueError("last page failed")
+    with pytest.raises(ValueError, match="last page"):
+        module.SyntheticsBinaries(config(storage)).prune(authoritative=True)
+    storage.delete_blob.assert_not_called()
+
+
+def test_mobile_version_unchanged_never_requests_presigned_download():
+    cfg = config(MagicMock())
+    cfg.state.blob_storage.blob_size.return_value = 42
+    asyncio.run(SyntheticsMobileApplicationsVersions(cfg).stage_version("version"))
+    cfg.source_client.post.assert_not_called()
+
+
+def test_flag_off_import_does_not_touch_blobs():
+    cfg = config(MagicMock())
+    cfg.stage_synthetics_binaries = False
+    payload = {
+        "type": "api",
+        "public_id": "test",
+        "monitor_id": 1,
+        "config": {"request": {"files": [{"bucketKey": "key"}]}},
+    }
+    cfg.source_client.get.return_value = payload
+    asyncio.run(SyntheticsTests(cfg).import_resource(resource=payload))
+    asyncio.run(SyntheticsMobileApplicationsVersions(cfg).import_resource(resource={"id": "version"}))
+    assert cfg.state.blob_storage.mock_calls == []
+
+
+def test_staging_flags_defaults_and_validation():
+    from tests.unit.test_cli_parameters import invoke_import, invoke_sync
+
+    for invoke in [invoke_import, invoke_sync]:
+        result, command = invoke([])
+        assert result.exit_code == 0
+        assert command.call_args.kwargs["stage_synthetics_binaries"] is False
+        assert command.call_args.kwargs["synthetics_binaries_max_bytes"] == 10 * 1024**3
+        result, command = invoke(["--stage-synthetics-binaries", "--synthetics-binaries-max-bytes", "123"])
+        assert result.exit_code == 0
+        assert command.call_args.kwargs["stage_synthetics_binaries"] is True
+        assert command.call_args.kwargs["synthetics_binaries_max_bytes"] == 123
+        result, command = invoke(["--synthetics-binaries-max-bytes", "-1"])
+        assert result.exit_code == 2
+        command.assert_not_called()
+
+
+@pytest.mark.parametrize("authoritative", [set(), {"synthetics_tests"}, {"synthetics_mobile_applications_versions"}])
+def test_chunked_import_does_not_prune(authoritative):
+    module = staging_module()
+    storage = MagicMock()
+    cfg = config(storage)
+    module.SyntheticsBinaries(cfg).prune_import(authoritative)
+    storage.list_blobs.assert_not_called()
+    storage.delete_blob.assert_not_called()
+    cfg.logger.info.assert_called()
+
+
+def test_complete_combined_import_prunes():
+    module = staging_module()
+    storage = MagicMock()
+    key = module.mobile_version_key("orphan")
+    storage.list_blobs.return_value = {key: 3}
+    module.SyntheticsBinaries(config(storage)).prune_import({module.TESTS_TYPE, module.MOBILE_TYPE})
+    storage.delete_blob.assert_called_once_with(key)
+
+
+@pytest.mark.parametrize("latest", [True, False])
+def test_versions_only_import_resolves_references_from_stored_tests(latest):
+    from datadog_sync.constants import Origin
+    from datadog_sync.utils.storage._base_storage import StorageData
+
+    storage = MagicMock()
+    data = StorageData()
+    data.source["synthetics_tests"]["test"] = {
+        "options": {
+            "mobileApplication": {
+                "applicationId": "app",
+                "referenceId": "app" if latest else "wanted",
+                "referenceType": "latest" if latest else "version",
+            }
+        }
+    }
+    storage.get.return_value = data
+    cfg = config(storage)
+    cfg.resources_arg = ["synthetics_mobile_applications_versions"]
+    model = SyntheticsMobileApplicationsVersions(cfg)
+    with patch.object(model, "stage_version", new_callable=AsyncMock) as stage:
+        asyncio.run(model.import_resource(resource={"id": "wanted", "application_id": "app", "is_latest": True}))
+        asyncio.run(model.import_resource(resource={"id": "other", "application_id": "app", "is_latest": False}))
+    stage.assert_awaited_once_with("wanted")
+    storage.get.assert_called_once_with(Origin.SOURCE, resource_types=["synthetics_tests"])
+
+
+@pytest.mark.parametrize("error", [None, ValueError("state unavailable")])
+def test_versions_only_import_without_stored_tests_warns_and_skips(error):
+    from datadog_sync.utils.storage._base_storage import StorageData
+
+    storage = MagicMock()
+    storage.get.return_value = StorageData()
+    storage.get.side_effect = error
+    cfg = config(storage)
+    cfg.resources_arg = ["synthetics_mobile_applications_versions"]
+    model = SyntheticsMobileApplicationsVersions(cfg)
+    with patch.object(model, "stage_version", new_callable=AsyncMock) as stage:
+        asyncio.run(model.import_resource(resource={"id": "version", "application_id": "app", "is_latest": True}))
+    stage.assert_not_called()
+    cfg.logger.warning.assert_called()
+
+
+def test_latest_moves_stages_new_and_prunes_old(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    module = staging_module()
+    cfg = config(LocalFile())
+    old = module.mobile_version_key("old")
+    new = module.mobile_version_key("new")
+    cfg.state.blob_storage.put_blob(old, [b"old"])
+    stager = module.get_stager(cfg)
+    model = SyntheticsTests(cfg)
+    model.versions = [
+        {"id": "old", "application_id": "app", "is_latest": False},
+        {"id": "new", "application_id": "app", "is_latest": True},
+    ]
+    payload = {
+        "type": "mobile",
+        "public_id": "test",
+        "monitor_id": 1,
+        "options": {"mobileApplication": {"applicationId": "app", "referenceId": "app", "referenceType": "latest"}},
+    }
+    cfg.source_client.get.return_value = payload
+    cfg.source_client.post.return_value = "https://download"
+    with patch.object(module.aiohttp, "ClientSession", return_value=session_for(Response([b"new"], 3))):
+        asyncio.run(model.import_resource(resource=payload))
+    stager.prune_import({module.TESTS_TYPE, module.MOBILE_TYPE})
+    assert cfg.state.blob_storage.blob_size(old) is None
+    assert cfg.state.blob_storage.read_blob(new) == b"new"
+
+
+@pytest.mark.parametrize("action", ["create_resource", "update_resource"])
+def test_test_apply_missing_file_never_calls_source(action, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    cfg = config(LocalFile())
+    cfg.state.destination = {"synthetics_tests": {"test#1": {"public_id": "dest"}}}
+    model = SyntheticsTests(cfg)
+    payload = {"type": "api", "config": {"request": {"files": [{"bucketKey": "key"}]}}}
+    with pytest.raises(SkipResource, match="file not staged"):
+        asyncio.run(getattr(model, action)("test#1", payload))
+    cfg.source_client.post.assert_not_called()
+    cfg.source_client.get.assert_not_called()
+    cfg.destination_client.post.assert_not_called()
+    cfg.destination_client.put.assert_not_called()
+
+
+def test_blob_key_untrusted_ids_cannot_escape_prefix():
+    module = staging_module()
+    assert module.mobile_version_key("../../secret") == (
+        "resources/blobs/synthetics_mobile_applications_versions/..%2F..%2Fsecret.bin"
+    )
+    assert "/../" not in module.test_file_key("../../secret", "bucket")
+
+
+@pytest.mark.parametrize("status", [304, 403, 500])
+def test_download_requires_2xx_status(tmp_path, monkeypatch, status):
+    monkeypatch.chdir(tmp_path)
+    module = staging_module()
+    cfg = config(LocalFile())
+    response = Response([b"error"], 5)
+    response.status = status
+    key = module.mobile_version_key("version")
+    with patch.object(module.aiohttp, "ClientSession", return_value=session_for(response)):
+        asyncio.run(module.SyntheticsBinaries(cfg).stage(key, "https://download"))
+    assert cfg.state.blob_storage.blob_size(key) is None
+    cfg.logger.error.assert_called()
+
+
+def test_flag_on_sync_branch_source_client_ast_gate():
+    import ast
+    import inspect
+    import textwrap
+
+    for model, method_name in [
+        (SyntheticsMobileApplicationsVersions, "_create_mobile_version"),
+        (SyntheticsTests, "_download_file"),
+    ]:
+        tree = ast.parse(textwrap.dedent(inspect.getsource(getattr(model, method_name))))
+        flag_branch = next(
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.If)
+            and (ast.unparse(node.test) == "staged" or "stage_synthetics_binaries" in ast.unparse(node.test))
+        )
+        flag_on_code = "\n".join(ast.unparse(node) for node in flag_branch.body)
+        assert "source_client" not in flag_on_code
+        assert "legacy" not in flag_on_code

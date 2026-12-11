@@ -15,7 +15,8 @@ from typing import TYPE_CHECKING, Optional, List, Dict, Tuple, cast
 from yarl import URL
 
 from datadog_sync.utils.base_resource import BaseResource, ResourceConfig, ResourceConnectionResult, TaggingConfig
-from datadog_sync.utils.resource_utils import find_attr
+from datadog_sync.utils.resource_utils import find_attr, SkipResource
+from datadog_sync.utils.synthetics_binaries import get_stager, test_file_key
 from datadog_sync.model.synthetics_mobile_applications_versions import SyntheticsMobileApplicationsVersions
 
 if TYPE_CHECKING:
@@ -233,6 +234,21 @@ class SyntheticsTests(BaseResource):
                 if i["application_id"] == resource["options"]["mobileApplication"]["applicationId"]
             ]
             resource["mobileApplicationsVersions"] = list(set(versions))
+            if getattr(self.config, "stage_synthetics_binaries", False) is True:
+                mobile = resource["options"]["mobileApplication"]
+                if mobile.get("referenceType") == "latest":
+                    referenced = [
+                        v["id"]
+                        for v in mobile_versions
+                        if v["application_id"] == mobile["applicationId"] and v.get("is_latest")
+                    ]
+                    if len(referenced) != 1:
+                        raise ValueError("Could not resolve current latest mobile version")
+                else:
+                    referenced = [mobile["referenceId"]]
+                versions_model = SyntheticsMobileApplicationsVersions(self.config)
+                for version_id in referenced:
+                    await versions_model.stage_version(version_id)
         elif resource.get("type") == "network":
             resp = await source_client.get(
                 self.network_test_path.format(_id),
@@ -241,6 +257,8 @@ class SyntheticsTests(BaseResource):
             resource = self._unwrap_network_response(resp)
 
         resource = cast(dict, resource)
+        if getattr(self.config, "stage_synthetics_binaries", False) is True:
+            await self._stage_files(resource)
         return f"{resource['public_id']}#{resource['monitor_id']}", resource
 
     async def pre_resource_action_hook(self, _id, resource: Dict) -> None:
@@ -320,7 +338,36 @@ class SyntheticsTests(BaseResource):
                 result.append((step_files, "browser-upload-file-step"))
         return result
 
+    async def _stage_files(self, resource: Dict) -> None:
+        stager = get_stager(self.config)
+        public_id = resource["public_id"]
+        for files, _prefix in self._get_file_lists_with_bucket_keys(resource):
+            for file in files:
+                bucket_key = file.get("bucketKey")
+                if not bucket_key:
+                    continue
+                key = test_file_key(public_id, bucket_key)
+                try:
+                    if stager.existing(key):
+                        continue
+                    response = await self.config.source_client.post(
+                        _FILE_DOWNLOAD_PATH.format(public_id), {"bucketKey": bucket_key}
+                    )
+                    url = response["url"] if isinstance(response, dict) else response.strip('"')
+                    await stager.stage(key, url)
+                except Exception as error:
+                    self.config.logger.error(f"synthetics-binaries counter=failed value=1 key={key} error={error}")
+
     async def _download_file(self, source_public_id: str, bucket_key: str) -> bytes:
+        if getattr(self.config, "stage_synthetics_binaries", False) is True:
+            storage = self.config.state.blob_storage
+            key = test_file_key(source_public_id, bucket_key)
+            if storage.blob_size(key) is None:
+                raise SkipResource(source_public_id, self.resource_type, "file not staged")
+            return storage.read_blob(key)
+        return await self._download_file_legacy(source_public_id, bucket_key)
+
+    async def _download_file_legacy(self, source_public_id: str, bucket_key: str) -> bytes:
         """Download a file from the source org via the presigned URL endpoint."""
         source_client = self.config.source_client
         resp = await source_client.post(
@@ -358,6 +405,8 @@ class SyntheticsTests(BaseResource):
                     file_dict.pop("bucketKey")
                     file_dict["content"] = content
                     file_dict["size"] = len(content)
+                except SkipResource:
+                    raise
                 except Exception as e:
                     self.config.logger.error(
                         f"Failed to download file {bucket_key} from source test {source_public_id}; "
