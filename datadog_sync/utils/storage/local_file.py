@@ -223,39 +223,46 @@ class LocalFile(BaseStorage):
 
     def blob_size(self, key: str) -> Optional[int]:
         try:
-            return os.path.getsize(key)
+            return os.path.getsize(Path(self.source_resources_path) / key)
         except FileNotFoundError:
             return None
 
     def put_blob(self, key: str, chunks: Iterable[bytes]) -> int:
-        parent = os.path.dirname(key)
+        path = Path(self.source_resources_path) / key
+        parent = path.parent
         os.makedirs(parent, exist_ok=True)
         size = 0
-        with tempfile.NamedTemporaryFile(dir=parent, delete=False) as output:
+        with tempfile.NamedTemporaryFile(dir=parent, suffix=".staging", delete=False) as output:
             temporary = output.name
             try:
                 for chunk in chunks:
                     size += output.write(chunk)
                 output.close()
-                os.replace(temporary, key)
+                os.replace(temporary, path)
             finally:
+                output.close()
                 if os.path.exists(temporary):
                     os.unlink(temporary)
         return size
 
     def read_blob_range(self, key: str, start: int, end: int) -> bytes:
-        with open(key, "rb") as source:
+        with open(Path(self.source_resources_path) / key, "rb") as source:
             source.seek(start)
             return source.read(max(0, end - start + 1))
 
     def read_blob(self, key: str) -> bytes:
-        return Path(key).read_bytes()
+        return (Path(self.source_resources_path) / key).read_bytes()
 
     def delete_blob(self, key: str) -> None:
         try:
-            os.unlink(key)
+            os.unlink(Path(self.source_resources_path) / key)
         except FileNotFoundError:
             pass
 
     def list_blobs(self, prefix: str) -> Dict[str, int]:
-        return {path.as_posix(): path.stat().st_size for path in Path(prefix).rglob("*.bin") if path.is_file()}
+        root = Path(self.source_resources_path)
+        return {
+            path.relative_to(root).as_posix(): path.stat().st_size
+            for path in (root / prefix).rglob("*.bin")
+            if path.is_file()
+        }

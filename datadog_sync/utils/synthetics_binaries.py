@@ -10,11 +10,12 @@ import aiohttp
 import certifi
 from yarl import URL
 
+from datadog_sync.constants import Command
+
 
 BLOBS_PREFIX = "resources/blobs/"
 MOBILE_TYPE = "synthetics_mobile_applications_versions"
 TESTS_TYPE = "synthetics_tests"
-_DOWNLOADS = asyncio.Semaphore(2)
 _CHUNK_SIZE = 8 * 1024**2
 
 
@@ -42,7 +43,50 @@ class SyntheticsBinaries:
         self.storage = config.state.blob_storage
         self.referenced = set()
         # Serialize each org's cap check and publication, including unknown-length downloads.
-        self._lock = asyncio.Lock()
+        self._lock = None
+        self._blobs = None
+        self._total = 0
+        self._pending = {}
+        self._authoritative = False
+
+    def queue(self, key: str, path: str, payload: dict) -> None:
+        if self.config.command != Command.IMPORT.value:
+            return
+        self.referenced.add(key)
+        self._pending[key] = (path, payload)
+
+    def _list_blobs(self):
+        if self._blobs is None:
+            # Cap and prune assume one IMPORT per org; managed-sync holds the per-org dispatch lock.
+            self._blobs = self.storage.list_blobs(BLOBS_PREFIX)
+            self._total = sum(
+                size for key, size in self._blobs.items() if not self._authoritative or key in self.referenced
+            )
+        return self._blobs
+
+    async def flush_import(self, authoritative_types) -> None:
+        if self.config.command != Command.IMPORT.value:
+            return
+        # Partial imports cannot identify stale blobs, so they count every stored byte against the cap.
+        self._authoritative = {MOBILE_TYPE, TESTS_TYPE}.issubset(authoritative_types)
+        self._list_blobs()
+        for key in sorted(self._pending):
+            try:
+                if self.existing(key):
+                    continue
+                path, payload = self._pending[key]
+                response = await self.config.source_client.post(path, payload)
+                url = response["url"] if isinstance(response, dict) else response.strip("\"'")
+                await self.stage(key, url)
+            except Exception as error:
+                self.config.logger.error(
+                    f"synthetics-binaries counter=failed value=1 key={key} error={type(error).__name__}"
+                )
+        self._pending.clear()
+
+    def _cap_exceeded(self, key):
+        counter = "cap_exceeded" if self._authoritative else "cap_exceeded_stale"
+        self.config.logger.error(f"synthetics-binaries counter={counter} value=1 key={key}")
 
     def existing(self, key: str) -> bool:
         self.referenced.add(key)
@@ -52,35 +96,43 @@ class SyntheticsBinaries:
         return False
 
     async def stage(self, key: str, url: str) -> None:
+        if self.config.command != Command.IMPORT.value:
+            return
         self.referenced.add(key)
+        if self._lock is None:
+            self._lock = asyncio.Lock()
         try:
-            async with _DOWNLOADS, self._lock:
+            async with self._lock:
                 if self.existing(key):
                     return
-                # Cap and prune assume one IMPORT per org; managed-sync holds the per-org dispatch lock.
-                total = sum(self.storage.list_blobs(BLOBS_PREFIX).values())
-                remaining = self.config.synthetics_binaries_max_bytes - total
+                self._list_blobs()
+                remaining = self.config.synthetics_binaries_max_bytes - self._total
                 context = ssl.create_default_context(cafile=certifi.where())
                 async with aiohttp.ClientSession(
                     connector=aiohttp.TCPConnector(ssl=context),
                     trust_env=self.config.source_client.trust_env,
                     auto_decompress=False,
                 ) as session:
-                    async with session.get(URL(url, encoded=True)) as response:
-                        response.raise_for_status()
-                        if not 200 <= response.status < 300:
+                    async with session.get(URL(url, encoded=True), headers={"Accept-Encoding": "identity"}) as response:
+                        if response.status != 200:
                             raise ValueError(f"download returned HTTP {response.status}")
+                        if "Content-Encoding" in response.headers:
+                            raise ValueError("download returned Content-Encoding")
                         header = response.headers.get("Content-Length")
                         expected = int(header) if header is not None else None
                         if expected is not None and expected < 0:
                             raise ValueError("invalid Content-Length")
                         if remaining < 0 or (expected is not None and expected > remaining):
-                            self.config.logger.error(f"synthetics-binaries counter=cap_exceeded value=1 key={key}")
+                            self._cap_exceeded(key)
                             return
                         size = await self._stream(key, response, expected, remaining)
+                        self._blobs[key] = size
+                        self._total += size
                 self.config.logger.info(f"synthetics-binaries counter=staged value=1 key={key} bytes={size}")
         except Exception as error:
-            self.config.logger.error(f"synthetics-binaries counter=failed value=1 key={key} error={error}")
+            self.config.logger.error(
+                f"synthetics-binaries counter=failed value=1 key={key} error={type(error).__name__}"
+            )
 
     async def _stream(self, key, response, expected, remaining):
         loop = asyncio.get_running_loop()
@@ -117,7 +169,7 @@ class SyntheticsBinaries:
             async for chunk in response.content.iter_chunked(_CHUNK_SIZE):
                 size += len(chunk)
                 if size > remaining:
-                    self.config.logger.error(f"synthetics-binaries counter=cap_exceeded value=1 key={key}")
+                    self._cap_exceeded(key)
                     raise ValueError("binary cap exceeded")
                 if expected is not None and size > expected:
                     raise ValueError("Content-Length mismatch")
@@ -152,7 +204,7 @@ class SyntheticsBinaries:
         if not authoritative:
             return
         # Materialize the entire listing before any deletion; a failed page must not prune.
-        blobs = self.storage.list_blobs(BLOBS_PREFIX)
+        blobs = self._list_blobs()
         for key in blobs:
             if key.startswith((f"{BLOBS_PREFIX}{MOBILE_TYPE}/", f"{BLOBS_PREFIX}{TESTS_TYPE}/")):
                 if key not in self.referenced:

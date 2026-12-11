@@ -780,14 +780,13 @@ class ResourcesHandler:
             authoritative_types = self._authoritative_import_types
             if self.worker.counter.failure:
                 authoritative_types = set()
+            await get_stager(self.config).flush_import(authoritative_types)
             get_stager(self.config).prune_import(authoritative_types)
 
     async def import_resources_without_saving(self) -> None:
         self._authoritative_import_types = set()
         if getattr(self.config, "stage_synthetics_binaries", False) is True:
-            from datadog_sync.utils.synthetics_binaries import get_stager
-
-            get_stager(self.config).referenced.clear()
+            self.config._synthetics_binaries = None
         self.config.state.clear_source_authoritative(self.config.resources_arg)
         self._import_attempts_by_type = defaultdict(int)
         self._import_transient_failures_by_type = defaultdict(int)

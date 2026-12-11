@@ -297,6 +297,7 @@ class AzureBlobContainer(BaseStorage):
         blob = self.container_client.get_blob_client(key)
         blocks = []
         size = 0
+        # No abort needed: Azure garbage-collects uncommitted blocks after about seven days.
         upload = uuid.uuid4().hex
         for chunk in chunks:
             block = base64.b64encode(f"{upload}-{len(blocks):08d}".encode()).decode()

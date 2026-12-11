@@ -12,7 +12,7 @@ import hashlib
 import ssl
 from typing import Optional, List, Dict, Tuple, cast
 
-from datadog_sync.constants import Origin
+from datadog_sync.constants import Command, Origin
 from datadog_sync.utils.base_resource import BaseResource, ResourceConfig
 from datadog_sync.model.synthetics_mobile_applications import _read_shared_mobile_resource
 from datadog_sync.utils.custom_client import CustomClient
@@ -66,6 +66,7 @@ class SyntheticsMobileApplicationsVersions(BaseResource):
         resource = cast(dict, resource)
         if (
             getattr(self.config, "stage_synthetics_binaries", False) is True
+            and self.config.command == Command.IMPORT.value
             and "synthetics_tests" not in self.config.resources_arg
         ):
             await self._stage_from_stored_tests(resource)
@@ -137,7 +138,6 @@ class SyntheticsMobileApplicationsVersions(BaseResource):
         resp = await self.config.destination_client.post(
             self.applications_path + f"/{destination_application_id}/multipart-presigned-urls", parts
         )
-        self.config.logger.debug(f"resp: {resp}")
 
         file_name = resp["file_name"]
         upload_id = resp["multipart_presigned_urls_params"]["upload_id"]
@@ -164,20 +164,21 @@ class SyntheticsMobileApplicationsVersions(BaseResource):
                 async with session.put(
                     url=url, data=chunk, headers=headers, skip_auto_headers=["Content-Type"]
                 ) as response:
-                    resp_body = await response.read()
+                    await response.read()
                     if response.status >= 400:
                         self.config.logger.error(
-                            f"S3 upload failed for part {part_number}: "
-                            + f"{response.status} - {resp_body.decode('utf-8', errors='replace')}"
+                            f"S3 upload failed for part {part_number}: " + f"HTTP {response.status}"
                         )
                     if "Etag" in response.headers:
                         complete_parts.append(
                             {"PartNumber": int(part_number), "ETag": response.headers["Etag"].replace('"', "")}
                         )
                     else:
-                        raise SkipResource(_id, self.resource_type, f"Could not upload mobile application: {response}")
+                        raise SkipResource(
+                            _id, self.resource_type, f"Could not upload mobile application: HTTP {response.status}"
+                        )
         except Exception as err:
-            self.config.logger.error(f"Error duing mobile app upload: {err}")
+            self.config.logger.error(f"Error during mobile app upload: {type(err).__name__}")
             raise err
         finally:
             await session.close()
@@ -203,7 +204,6 @@ class SyntheticsMobileApplicationsVersions(BaseResource):
         source_client = self.config.source_client
         presigned_download_url = await source_client.post(self.resource_config.base_path + f"/{_id}/download", {})
         presigned_download_url = presigned_download_url.replace("'", "")
-        self.config.logger.debug(f"downloading from: {presigned_download_url}")
 
         # download the blob the blob
         ssl_context = ssl.create_default_context(cafile=certifi.where())
@@ -240,15 +240,9 @@ class SyntheticsMobileApplicationsVersions(BaseResource):
     async def stage_version(self, version_id: str) -> None:
         if version_id in SHARED_MOBILE_APPLICATION_VERSIONS:
             return
-        stager = get_stager(self.config)
-        key = mobile_version_key(version_id)
-        try:
-            if stager.existing(key):
-                return
-            url = await self.config.source_client.post(self.resource_config.base_path + f"/{version_id}/download", {})
-            await stager.stage(key, url.replace("'", ""))
-        except Exception as error:
-            self.config.logger.error(f"synthetics-binaries counter=failed value=1 key={key} error={error}")
+        get_stager(self.config).queue(
+            mobile_version_key(version_id), self.resource_config.base_path + f"/{version_id}/download", {}
+        )
 
     async def create_resource(self, _id: str, resource: Dict) -> Tuple[str, Dict]:
         if _id in SHARED_MOBILE_APPLICATION_VERSIONS:

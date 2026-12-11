@@ -14,6 +14,7 @@ from copy import deepcopy
 from typing import TYPE_CHECKING, Optional, List, Dict, Tuple, cast
 from yarl import URL
 
+from datadog_sync.constants import Command
 from datadog_sync.utils.base_resource import BaseResource, ResourceConfig, ResourceConnectionResult, TaggingConfig
 from datadog_sync.utils.resource_utils import find_attr, SkipResource
 from datadog_sync.utils.synthetics_binaries import get_stager, test_file_key
@@ -234,7 +235,10 @@ class SyntheticsTests(BaseResource):
                 if i["application_id"] == resource["options"]["mobileApplication"]["applicationId"]
             ]
             resource["mobileApplicationsVersions"] = list(set(versions))
-            if getattr(self.config, "stage_synthetics_binaries", False) is True:
+            if (
+                getattr(self.config, "stage_synthetics_binaries", False) is True
+                and self.config.command == Command.IMPORT.value
+            ):
                 mobile = resource["options"]["mobileApplication"]
                 if mobile.get("referenceType") == "latest":
                     referenced = [
@@ -243,7 +247,10 @@ class SyntheticsTests(BaseResource):
                         if v["application_id"] == mobile["applicationId"] and v.get("is_latest")
                     ]
                     if len(referenced) != 1:
-                        raise ValueError("Could not resolve current latest mobile version")
+                        self.config.logger.warning(
+                            f"Cannot stage mobile binary for test {_id}: could not resolve current latest version"
+                        )
+                        referenced = []
                 else:
                     referenced = [mobile["referenceId"]]
                 versions_model = SyntheticsMobileApplicationsVersions(self.config)
@@ -257,7 +264,10 @@ class SyntheticsTests(BaseResource):
             resource = self._unwrap_network_response(resp)
 
         resource = cast(dict, resource)
-        if getattr(self.config, "stage_synthetics_binaries", False) is True:
+        if (
+            getattr(self.config, "stage_synthetics_binaries", False) is True
+            and self.config.command == Command.IMPORT.value
+        ):
             await self._stage_files(resource)
         return f"{resource['public_id']}#{resource['monitor_id']}", resource
 
@@ -347,16 +357,7 @@ class SyntheticsTests(BaseResource):
                 if not bucket_key:
                     continue
                 key = test_file_key(public_id, bucket_key)
-                try:
-                    if stager.existing(key):
-                        continue
-                    response = await self.config.source_client.post(
-                        _FILE_DOWNLOAD_PATH.format(public_id), {"bucketKey": bucket_key}
-                    )
-                    url = response["url"] if isinstance(response, dict) else response.strip('"')
-                    await stager.stage(key, url)
-                except Exception as error:
-                    self.config.logger.error(f"synthetics-binaries counter=failed value=1 key={key} error={error}")
+                stager.queue(key, _FILE_DOWNLOAD_PATH.format(public_id), {"bucketKey": bucket_key})
 
     async def _download_file(self, source_public_id: str, bucket_key: str) -> bytes:
         if getattr(self.config, "stage_synthetics_binaries", False) is True:
@@ -410,7 +411,7 @@ class SyntheticsTests(BaseResource):
                 except Exception as e:
                     self.config.logger.error(
                         f"Failed to download file {bucket_key} from source test {source_public_id}; "
-                        f"removing file from payload. Error: {e}"
+                        f"removing file from payload. Error: {type(e).__name__}"
                     )
                     to_remove.append(file_dict)
             for f in to_remove:
