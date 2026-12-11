@@ -288,12 +288,14 @@ class AzureBlobContainer(BaseStorage):
         return src_data, dst_data
 
     def blob_size(self, key: str) -> Optional[int]:
+        key = self._blob_key(key)
         try:
             return self.container_client.get_blob_client(key).get_blob_properties().size
         except ResourceNotFoundError:
             return None
 
     def put_blob(self, key: str, chunks: Iterable[bytes]) -> int:
+        key = self._blob_key(key)
         blob = self.container_client.get_blob_client(key)
         blocks = []
         size = 0
@@ -308,18 +310,25 @@ class AzureBlobContainer(BaseStorage):
         return size
 
     def read_blob_range(self, key: str, start: int, end: int) -> bytes:
+        key = self._blob_key(key)
         if end < start:
             return b""
         return self.container_client.download_blob(key, offset=start, length=end - start + 1).readall()
 
     def read_blob(self, key: str) -> bytes:
+        key = self._blob_key(key)
         return self.container_client.download_blob(key).readall()
 
     def delete_blob(self, key: str) -> None:
+        key = self._blob_key(key)
         try:
             self.container_client.delete_blob(key)
         except ResourceNotFoundError:
             pass
 
     def list_blobs(self, prefix: str) -> Dict[str, int]:
-        return {blob.name: blob.size for blob in self.container_client.list_blobs(name_starts_with=prefix)}
+        namespace = self._blob_key("")
+        prefix = self._blob_key(prefix)
+        return {
+            blob.name[len(namespace) :]: blob.size for blob in self.container_client.list_blobs(name_starts_with=prefix)
+        }

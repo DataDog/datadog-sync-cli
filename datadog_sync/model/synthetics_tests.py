@@ -17,7 +17,12 @@ from yarl import URL
 from datadog_sync.constants import Command
 from datadog_sync.utils.base_resource import BaseResource, ResourceConfig, ResourceConnectionResult, TaggingConfig
 from datadog_sync.utils.resource_utils import find_attr, SkipResource
-from datadog_sync.utils.synthetics_binaries import get_stager, test_file_key
+from datadog_sync.utils.synthetics_binaries import (
+    TEST_FILE_MAX_BYTES,
+    get_stager,
+    test_file_key,
+    sanitize_binary_errors,
+)
 from datadog_sync.model.synthetics_mobile_applications_versions import SyntheticsMobileApplicationsVersions
 
 if TYPE_CHECKING:
@@ -365,17 +370,24 @@ class SyntheticsTests(BaseResource):
         if getattr(self.config, "stage_synthetics_binaries", False) is True:
             storage = self.config.state.blob_storage
             key = test_file_key(source_public_id, bucket_key)
-            if storage.blob_size(key) is None:
+            size = storage.blob_size(key)
+            if size is None:
                 raise SkipResource(source_public_id, self.resource_type, "file not staged")
-            return storage.read_blob(key)
+            if size > TEST_FILE_MAX_BYTES:
+                reason = f"test file exceeds {TEST_FILE_MAX_BYTES} byte limit"
+                self.config.logger.error(reason)
+                raise SkipResource(source_public_id, self.resource_type, reason)
+            return storage.read_blob_range(key, 0, TEST_FILE_MAX_BYTES - 1)
         return await self._download_file_legacy(source_public_id, bucket_key)
 
+    @sanitize_binary_errors
     async def _download_file_legacy(self, source_public_id: str, bucket_key: str) -> bytes:
         """Download a file from the source org via the presigned URL endpoint."""
         source_client = self.config.source_client
         resp = await source_client.post(
             _FILE_DOWNLOAD_PATH.format(source_public_id),
             {"bucketKey": bucket_key},
+            redact_errors=True,
         )
         if isinstance(resp, dict):
             presigned_url = resp["url"]

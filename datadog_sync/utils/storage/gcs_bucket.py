@@ -282,10 +282,12 @@ class GCSBucket(BaseStorage):
         return src_data, dst_data
 
     def blob_size(self, key: str) -> Optional[int]:
+        key = self._blob_key(key)
         blob = self.bucket.get_blob(key)
         return blob.size if blob is not None else None
 
     def put_blob(self, key: str, chunks: Iterable[bytes]) -> int:
+        key = self._blob_key(key)
         writer = self.bucket.blob(key).open("wb", chunk_size=8 * 1024**2, ignore_flush=True)
         size = 0
         try:
@@ -299,18 +301,23 @@ class GCSBucket(BaseStorage):
         return size
 
     def read_blob_range(self, key: str, start: int, end: int) -> bytes:
+        key = self._blob_key(key)
         if end < start:
             return b""
         return self.bucket.blob(key).download_as_bytes(start=start, end=end)
 
     def read_blob(self, key: str) -> bytes:
+        key = self._blob_key(key)
         return self.bucket.blob(key).download_as_bytes()
 
     def delete_blob(self, key: str) -> None:
+        key = self._blob_key(key)
         try:
             self.bucket.blob(key).delete()
         except NotFound:
             pass
 
     def list_blobs(self, prefix: str) -> Dict[str, int]:
-        return {blob.name: blob.size for blob in self.bucket.list_blobs(prefix=prefix)}
+        namespace = self._blob_key("")
+        prefix = self._blob_key(prefix)
+        return {blob.name[len(namespace) :]: blob.size for blob in self.bucket.list_blobs(prefix=prefix)}

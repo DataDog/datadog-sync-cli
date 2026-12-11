@@ -89,6 +89,9 @@ class StorageData:
 class BaseStorage(ABC):
     """Base class for storage"""
 
+    def _blob_key(self, key: str) -> str:
+        return f"{self.source_resources_path.rstrip('/')}/{key}"
+
     def blob_size(self, key: str) -> Optional[int]:
         raise NotImplementedError
 

@@ -114,7 +114,7 @@ def session_for(response):
     session = MagicMock()
     session.get.return_value = response
     session.__aenter__ = AsyncMock(return_value=session)
-    session.__aexit__ = AsyncMock()
+    session.__aexit__ = AsyncMock(return_value=False)
     return session
 
 
@@ -297,7 +297,7 @@ def test_mobile_import_versions_and_test_apply_only_require_referenced_version(
             cfg.state.source[module.MOBILE_TYPE][version_id] = resource
         asyncio.run(stager.flush_import({module.TESTS_TYPE, module.MOBILE_TYPE}))
     cfg.source_client.post.assert_awaited_once_with(
-        f"/api/unstable/synthetics/mobile/applications/versions/{selected}/download", {}
+        f"/api/unstable/synthetics/mobile/applications/versions/{selected}/download", {}, redact_errors=True
     )
     unreferenced = "v1" if selected == "v2" else "v2"
     assert cfg.state.blob_storage.blob_size(module.mobile_version_key(unreferenced)) is None
@@ -371,6 +371,7 @@ def test_flag_off_mobile_import_keeps_all_version_dependencies():
 
 def test_gcs_blob_api_and_abort():
     storage = object.__new__(GCSBucket)
+    storage.source_resources_path = "state"
     storage.bucket = MagicMock()
     blob = storage.bucket.blob.return_value
     writer = blob.open.return_value
@@ -387,7 +388,7 @@ def test_gcs_blob_api_and_abort():
     blob.download_as_bytes.assert_called_with(start=1, end=3)
     assert storage.read_blob("key") == b"bcd"
     blob.download_as_bytes.assert_called_with()
-    storage.bucket.list_blobs.return_value = [SimpleNamespace(name="key", size=6)]
+    storage.bucket.list_blobs.return_value = [SimpleNamespace(name="state/key", size=6)]
     assert storage.list_blobs("prefix") == {"key": 6}
     storage.delete_blob("key")
     blob.delete.assert_called_once()
@@ -403,6 +404,7 @@ def test_s3_blob_api_pagination_and_abort():
     from botocore.exceptions import ClientError
 
     storage = object.__new__(AWSS3Bucket)
+    storage.source_resources_path = "state"
     storage.client = MagicMock()
     storage.bucket_name = "bucket"
     client = storage.client
@@ -417,17 +419,17 @@ def test_s3_blob_api_pagination_and_abort():
     assert storage.blob_size("missing") is None
     client.get_object.return_value["Body"].read.return_value = b"bcd"
     assert storage.read_blob_range("key", 1, 3) == b"bcd"
-    client.get_object.assert_called_with(Bucket="bucket", Key="key", Range="bytes=1-3")
+    client.get_object.assert_called_with(Bucket="bucket", Key="state/key", Range="bytes=1-3")
     assert storage.read_blob("key") == b"bcd"
-    client.get_object.assert_called_with(Bucket="bucket", Key="key")
+    client.get_object.assert_called_with(Bucket="bucket", Key="state/key")
     client.list_objects_v2.side_effect = [
-        {"Contents": [{"Key": "one", "Size": 1}], "IsTruncated": True, "NextContinuationToken": "next"},
-        {"Contents": [{"Key": "two", "Size": 2}]},
+        {"Contents": [{"Key": "state/one", "Size": 1}], "IsTruncated": True, "NextContinuationToken": "next"},
+        {"Contents": [{"Key": "state/two", "Size": 2}]},
     ]
     assert storage.list_blobs("prefix") == {"one": 1, "two": 2}
-    client.list_objects_v2.assert_called_with(Bucket="bucket", Prefix="prefix", ContinuationToken="next")
+    client.list_objects_v2.assert_called_with(Bucket="bucket", Prefix="state/prefix", ContinuationToken="next")
     storage.delete_blob("key")
-    client.delete_object.assert_called_with(Bucket="bucket", Key="key")
+    client.delete_object.assert_called_with(Bucket="bucket", Key="state/key")
     client.complete_multipart_upload.reset_mock()
     client.upload_part.side_effect = ValueError("upload failed")
     with pytest.raises(ValueError):
@@ -440,6 +442,7 @@ def test_azure_blob_api_and_no_commit_on_failure():
     from azure.core.exceptions import ResourceNotFoundError
 
     storage = object.__new__(AzureBlobContainer)
+    storage.source_resources_path = "state"
     storage.container_client = MagicMock()
     client = storage.container_client
     blob = client.get_blob_client.return_value
@@ -452,13 +455,13 @@ def test_azure_blob_api_and_no_commit_on_failure():
     assert storage.blob_size("missing") is None
     client.download_blob.return_value.readall.return_value = b"bcd"
     assert storage.read_blob_range("key", 1, 3) == b"bcd"
-    client.download_blob.assert_called_with("key", offset=1, length=3)
+    client.download_blob.assert_called_with("state/key", offset=1, length=3)
     assert storage.read_blob("key") == b"bcd"
-    client.download_blob.assert_called_with("key")
-    client.list_blobs.return_value = [SimpleNamespace(name="key", size=6)]
+    client.download_blob.assert_called_with("state/key")
+    client.list_blobs.return_value = [SimpleNamespace(name="state/key", size=6)]
     assert storage.list_blobs("prefix") == {"key": 6}
     storage.delete_blob("key")
-    client.delete_blob.assert_called_with("key")
+    client.delete_blob.assert_called_with("state/key")
     blob.commit_block_list.reset_mock()
     blob.stage_block.side_effect = ValueError("upload failed")
     with pytest.raises(ValueError):
@@ -964,7 +967,7 @@ def test_import_flushes_after_forced_dependencies_before_prune(tmp_path, monkeyp
     assert storage.read_blob(module.mobile_version_key("new")) == b"new"
     assert storage.blob_size(module.mobile_version_key("old")) is None
     cfg.source_client.post.assert_awaited_once_with(
-        "/api/unstable/synthetics/mobile/applications/versions/new/download", {}
+        "/api/unstable/synthetics/mobile/applications/versions/new/download", {}, redact_errors=True
     )
 
 
@@ -1067,3 +1070,358 @@ def test_import_listing_failure_skips_staging_and_pruning(tmp_path):
     assert "https://" not in str(cfg.logger.mock_calls)
     assert "secret" not in str(cfg.logger.mock_calls)
     assert storage.read_blob(key) == b"existing"
+
+
+@pytest.mark.parametrize("failure_point", ["presigned", "upload", "complete", "close"])
+def test_mobile_signed_url_errors_are_safe_through_apply_handler(tmp_path, failure_point):
+    import aiohttp
+    from yarl import URL
+    from datadog_sync.utils.resources_handler import ResourcesHandler
+
+    secret = "https://storage.invalid/file?signature=private-signature"
+    error = aiohttp.ClientResponseError(SimpleNamespace(real_url=URL(secret)), (), status=403, message=secret)
+    cfg = config(LocalFile(source_resources_path=str(tmp_path)))
+    cfg.command = Command.SYNC.value
+    cfg.skip_failed_resource_connections = False
+    cfg.state.source = defaultdict(dict)
+    cfg.state.destination = defaultdict(dict)
+    cfg.state.blob_storage.put_blob(staging_module().mobile_version_key("version"), [b"app"])
+    model = SyntheticsMobileApplicationsVersions(cfg)
+    cfg.state.source[model.resource_type]["version"] = {"application_id": "app"}
+    cfg.state.destination["synthetics_mobile_applications"]["app"] = {"id": "destination-app"}
+    cfg.resources = {model.resource_type: model}
+    model._send_action_metrics = AsyncMock()
+    cfg.destination_client.post.side_effect = [
+        (
+            error
+            if failure_point == "presigned"
+            else {
+                "file_name": "app",
+                "multipart_presigned_urls_params": {"upload_id": "id", "key": "key", "urls": {"1": secret}},
+            }
+        ),
+        error if failure_point == "complete" else {},
+    ]
+    session = MagicMock()
+    response = Response([])
+    response.headers = {"Etag": "etag"}
+    response.read = AsyncMock()
+    session.put.side_effect = error if failure_point == "upload" else None
+    session.put.return_value = response
+    session.close = AsyncMock(side_effect=error if failure_point == "close" else None)
+    handler = object.__new__(ResourcesHandler)
+    handler.config = cfg
+    handler.worker = MagicMock()
+    handler.sorter = MagicMock()
+    handler._emit = MagicMock()
+    with patch.object(staging_module().aiohttp, "ClientSession", return_value=session):
+        asyncio.run(handler._apply_resource_cb((model.resource_type, "version")))
+    handler.worker.counter.increment_failure.assert_called_once()
+    logs = str(cfg.logger.mock_calls)
+    assert secret not in logs
+    assert "private-signature" not in logs
+    assert "HTTP 403" in logs
+    assert "private-signature" not in str(handler._emit.mock_calls)
+
+
+@pytest.mark.parametrize("backend", [LocalFile, GCSBucket, AWSS3Bucket, AzureBlobContainer])
+def test_blob_namespaces_isolate_all_operations_and_prune(tmp_path, backend):
+    import io
+    from botocore.exceptions import ClientError
+
+    objects = {}
+
+    def make_storage(namespace):
+        if backend is LocalFile:
+            return LocalFile(source_resources_path=str(tmp_path / namespace))
+        storage = object.__new__(backend)
+        storage.source_resources_path = namespace + "/"
+        if backend is AWSS3Bucket:
+            client = storage.client = MagicMock()
+            storage.bucket_name = "shared"
+            client.create_multipart_upload.return_value = {"UploadId": "upload"}
+            pending = {}
+
+            def upload_part(**kw):
+                pending[kw["Key"]] = pending.get(kw["Key"], b"") + kw["Body"]
+                return {"ETag": "etag"}
+
+            client.upload_part.side_effect = upload_part
+            client.complete_multipart_upload.side_effect = lambda **kw: objects.update(
+                {kw["Key"]: pending.pop(kw["Key"])}
+            )
+
+            def head(**kw):
+                if kw["Key"] not in objects:
+                    raise ClientError({"Error": {"Code": "404"}}, "HeadObject")
+                return {"ContentLength": len(objects[kw["Key"]])}
+
+            client.head_object.side_effect = head
+
+            def read(**kw):
+                data = objects[kw["Key"]]
+                if "Range" in kw:
+                    start, end = map(int, kw["Range"].split("=")[1].split("-"))
+                    data = data[start : end + 1]
+                return {"Body": io.BytesIO(data)}
+
+            client.get_object.side_effect = read
+            client.delete_object.side_effect = lambda **kw: objects.pop(kw["Key"], None)
+            client.list_objects_v2.side_effect = lambda **kw: {
+                "Contents": [
+                    {"Key": key, "Size": len(data)} for key, data in objects.items() if key.startswith(kw["Prefix"])
+                ]
+            }
+        elif backend is GCSBucket:
+            bucket = storage.bucket = MagicMock()
+
+            def blob(key):
+                result = MagicMock()
+
+                def writer(*args, **kwargs):
+                    stream = io.BytesIO()
+                    stream.close = lambda: objects.update({key: stream.getvalue()})
+                    return stream
+
+                result.open.side_effect = writer
+                result.download_as_bytes.side_effect = lambda **kw: (
+                    objects[key][kw.get("start", 0) : kw["end"] + 1] if "end" in kw else objects[key]
+                )
+                result.delete.side_effect = lambda: objects.pop(key, None)
+                return result
+
+            bucket.blob.side_effect = blob
+            bucket.get_blob.side_effect = lambda key: (
+                SimpleNamespace(size=len(objects[key])) if key in objects else None
+            )
+            bucket.list_blobs.side_effect = lambda **kw: [
+                SimpleNamespace(name=k, size=len(v)) for k, v in objects.items() if k.startswith(kw["prefix"])
+            ]
+        else:
+            from azure.core.exceptions import ResourceNotFoundError
+
+            client = storage.container_client = MagicMock()
+
+            def blob(key):
+                result = MagicMock()
+                pending = []
+                result.stage_block.side_effect = lambda **kw: pending.append(kw["data"])
+                result.commit_block_list.side_effect = lambda blocks: objects.update({key: b"".join(pending)})
+
+                def properties():
+                    if key not in objects:
+                        raise ResourceNotFoundError()
+                    return SimpleNamespace(size=len(objects[key]))
+
+                result.get_blob_properties.side_effect = properties
+                return result
+
+            client.get_blob_client.side_effect = blob
+
+            def download(key, **kw):
+                data = objects[key]
+                if "offset" in kw:
+                    data = data[kw["offset"] : kw["offset"] + kw["length"]]
+                return SimpleNamespace(readall=lambda: data)
+
+            client.download_blob.side_effect = download
+            client.delete_blob.side_effect = lambda key: objects.pop(key, None)
+            client.list_blobs.side_effect = lambda **kw: [
+                SimpleNamespace(name=k, size=len(v)) for k, v in objects.items() if k.startswith(kw["name_starts_with"])
+            ]
+        return storage
+
+    first, second = make_storage("first"), make_storage("second")
+    module = staging_module()
+    key = module.mobile_version_key("shared-version")
+    first.put_blob(key, [b"first"])
+    assert second.blob_size(key) is None
+    second.put_blob(key, [b"second"])
+    assert first.blob_size(key) == 5
+    assert second.blob_size(key) == 6
+    assert first.read_blob(key) == b"first"
+    assert second.read_blob_range(key, 1, 3) == b"eco"
+    assert first.list_blobs(module.BLOBS_PREFIX) == {key: 5}
+    assert second.list_blobs(module.BLOBS_PREFIX) == {key: 6}
+    module.SyntheticsBinaries(config(second)).prune(authoritative=True)
+    assert second.blob_size(key) is None
+    assert first.read_blob(key) == b"first"
+    first.delete_blob(key)
+    assert first.list_blobs(module.BLOBS_PREFIX) == {}
+
+
+@pytest.mark.parametrize("failure", ["download", "listing", "cap", "presigned"])
+@pytest.mark.parametrize("emit_json", [False, True])
+def test_recoverable_staging_errors_keep_import_cli_exit_zero(tmp_path, failure, emit_json, caplog):
+    import logging
+    import click
+    from click.testing import CliRunner
+    from datadog_sync.commands.shared import utils
+    from datadog_sync.utils.log import Log
+
+    module = staging_module()
+    storage = LocalFile(source_resources_path=str(tmp_path))
+    cfg = config(storage)
+    cfg.logger = Log(False, emit_json=emit_json)
+    cfg.emit_json = emit_json
+    cfg.fatal_error = False
+    cfg.init_async = AsyncMock()
+    cfg.exit_async = AsyncMock()
+    if failure == "cap":
+        cfg.synthetics_binaries_max_bytes = 0
+    if failure == "presigned":
+        cfg.source_client.post.side_effect = ValueError("private-signature")
+    else:
+        cfg.source_client.post.return_value = "https://download"
+    if failure == "listing":
+        storage.list_blobs = MagicMock(side_effect=ValueError("private-signature"))
+    stager = module.SyntheticsBinaries(cfg)
+    stager.queue(module.mobile_version_key("version"), "/download", {})
+    handler = MagicMock()
+    handler.init_async = AsyncMock()
+
+    async def imported():
+        await stager.flush_import({module.MOBILE_TYPE, module.TESTS_TYPE})
+
+    handler.import_resources = AsyncMock(side_effect=imported)
+    handler.outcome_counts = {}
+
+    @click.command()
+    def command():
+        utils.run_cmd(Command.IMPORT)
+
+    caplog.set_level(logging.ERROR)
+    with patch.object(utils, "prepare_invocation", return_value={}), patch.object(utils, "root_options"), patch.object(
+        utils, "build_config", return_value=cfg
+    ), patch.object(utils, "ResourcesHandler", return_value=handler), patch.object(
+        module.aiohttp, "ClientSession", return_value=session_for(Response([b"app"], 3, failed=failure == "download"))
+    ):
+        result = CliRunner().invoke(command)
+    assert result.exit_code == 0, result.output
+    assert not cfg.logger.exception_logged
+    if emit_json:
+        assert '"level":"error"' in result.output.replace(" ", "")
+    else:
+        assert any(record.levelno == logging.ERROR for record in caplog.records)
+    cfg.logger.logger.handlers.clear()
+    cfg.logger.logger.propagate = True
+
+
+@pytest.mark.parametrize("known_length", [False, True])
+def test_oversized_test_file_is_not_staged(tmp_path, monkeypatch, known_length):
+    module = staging_module()
+    monkeypatch.setattr(module, "TEST_FILE_MAX_BYTES", 4)
+    storage = LocalFile(source_resources_path=str(tmp_path))
+    cfg = config(storage)
+    key = module.test_file_key("test", "file")
+    response = Response([b"123", b"45"], 5 if known_length else None)
+    with patch.object(module.aiohttp, "ClientSession", return_value=session_for(response)):
+        asyncio.run(module.SyntheticsBinaries(cfg).stage(key, "https://download"))
+    assert storage.blob_size(key) is None
+    assert "test file exceeds" in str(cfg.logger.error.mock_calls)
+
+
+def test_oversized_staged_test_file_skips_before_read(tmp_path):
+    module = staging_module()
+    storage = LocalFile(source_resources_path=str(tmp_path))
+    cfg = config(storage)
+    key = module.test_file_key("test", "file")
+    storage.put_blob(key, [b"old"])
+    with patch.object(storage, "blob_size", return_value=module.TEST_FILE_MAX_BYTES + 1), patch.object(
+        storage, "read_blob"
+    ) as read, patch.object(storage, "read_blob_range") as ranged:
+        with pytest.raises(SkipResource, match="test file exceeds"):
+            asyncio.run(SyntheticsTests(cfg)._download_file("test", "file"))
+    read.assert_not_called()
+    ranged.assert_not_called()
+    cfg.logger.error.assert_called_once()
+
+
+@pytest.mark.parametrize("status", [429, 500, 503])
+def test_presigned_metadata_retries_never_log_signed_urls(status, caplog):
+    import aiohttp
+    from yarl import URL
+    from datadog_sync.utils.custom_client import request_with_retry
+
+    secret = "https://storage.invalid/file?signature=private-signature"
+    response = MagicMock()
+    response.text = AsyncMock(return_value=secret)
+    response.raise_for_status.side_effect = aiohttp.ClientResponseError(
+        SimpleNamespace(real_url=URL(secret)), (), status=status, message=secret, headers={}
+    )
+    if status == 429:
+        response.raise_for_status.side_effect.headers = {"x-ratelimit-reset": "0"}
+    response.__aenter__.return_value = response
+    response.__aexit__.return_value = False
+    seen_kwargs = []
+
+    @request_with_retry
+    async def request(client, **kwargs):
+        seen_kwargs.append(kwargs)
+        return response
+
+    client = SimpleNamespace(retry_timeout=1, overload_status_counter=defaultdict(int))
+    with patch("datadog_sync.utils.custom_client.asyncio.sleep", new_callable=AsyncMock):
+        with pytest.raises(Exception):
+            asyncio.run(request(client, redact_errors=True))
+    assert seen_kwargs and all("redact_errors" not in kwargs for kwargs in seen_kwargs)
+    assert caplog.records
+    assert "private-signature" not in caplog.text
+    assert "https://" not in caplog.text
+
+
+def test_test_file_at_size_limit_uses_bounded_inline_read(tmp_path, monkeypatch):
+    module = staging_module()
+    monkeypatch.setattr(module, "TEST_FILE_MAX_BYTES", 4)
+    monkeypatch.setattr("datadog_sync.model.synthetics_tests.TEST_FILE_MAX_BYTES", 4)
+    storage = LocalFile(source_resources_path=str(tmp_path))
+    cfg = config(storage)
+    key = module.test_file_key("test", "file")
+    with patch.object(module.aiohttp, "ClientSession", return_value=session_for(Response([b'"ok"'], 4))):
+        asyncio.run(module.SyntheticsBinaries(cfg).stage(key, "https://download"))
+    payload = {"config": {"request": {"files": [{"bucketKey": "file"}]}}}
+    with patch.object(storage, "read_blob", side_effect=AssertionError("unbounded read")), patch.object(
+        storage, "read_blob_range", wraps=storage.read_blob_range
+    ) as read:
+        asyncio.run(SyntheticsTests(cfg)._replicate_files("test", payload))
+    read.assert_called_once_with(key, 0, 3)
+    assert payload["config"]["request"]["files"] == [{"content": "ok", "size": 2}]
+    cfg.logger.error.assert_not_called()
+
+
+@pytest.mark.parametrize("emit_json", [False, True])
+def test_nonfatal_error_does_not_clear_previous_fatal_error(emit_json):
+    from datadog_sync.utils.log import Log
+
+    logger = Log(False, emit_json=emit_json)
+    logger.error("fatal error")
+    logger.error("recoverable error", fatal=False)
+    assert logger.exception_logged
+    logger.logger.handlers.clear()
+    logger.logger.propagate = True
+
+
+@pytest.mark.parametrize("model_class", [SyntheticsTests, SyntheticsMobileApplicationsVersions])
+@pytest.mark.parametrize("failure_point", ["presigned", "download"])
+def test_legacy_download_exceptions_are_sanitized(model_class, failure_point):
+    import aiohttp
+    from yarl import URL
+
+    module = staging_module()
+    secret = "https://storage.invalid/file?signature=private-signature"
+    error = aiohttp.ClientResponseError(SimpleNamespace(real_url=URL(secret)), (), status=403, message=secret)
+    cfg = config(MagicMock())
+    cfg.stage_synthetics_binaries = False
+    cfg.source_client.post.side_effect = error if failure_point == "presigned" else None
+    cfg.source_client.post.return_value = secret
+    session = session_for(Response([]))
+    session.get.side_effect = error
+    model = model_class(cfg)
+    with patch.object(module.aiohttp, "ClientSession", return_value=session):
+        with pytest.raises(module.SyntheticsBinaryError, match="HTTP 403") as caught:
+            if model_class is SyntheticsTests:
+                asyncio.run(model._download_file_legacy("test", "file"))
+            else:
+                asyncio.run(model._download_mobile_version_legacy("version"))
+    assert "private-signature" not in str(caught.value)
+    assert caught.value.__suppress_context__

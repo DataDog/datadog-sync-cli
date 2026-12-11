@@ -302,6 +302,7 @@ class AWSS3Bucket(BaseStorage):
         return src_data, dst_data
 
     def blob_size(self, key: str) -> Optional[int]:
+        key = self._blob_key(key)
         try:
             return self.client.head_object(Bucket=self.bucket_name, Key=key)["ContentLength"]
         except ClientError as error:
@@ -310,6 +311,7 @@ class AWSS3Bucket(BaseStorage):
             raise
 
     def put_blob(self, key: str, chunks: Iterable[bytes]) -> int:
+        key = self._blob_key(key)
         upload = self.client.create_multipart_upload(Bucket=self.bucket_name, Key=key)["UploadId"]
         params = {"Bucket": self.bucket_name, "Key": key, "UploadId": upload}
         parts = []
@@ -337,6 +339,7 @@ class AWSS3Bucket(BaseStorage):
         return size
 
     def read_blob_range(self, key: str, start: int, end: int) -> bytes:
+        key = self._blob_key(key)
         if end < start:
             return b""
         response = self.client.get_object(Bucket=self.bucket_name, Key=key, Range=f"bytes={start}-{end}")
@@ -346,6 +349,7 @@ class AWSS3Bucket(BaseStorage):
             response["Body"].close()
 
     def read_blob(self, key: str) -> bytes:
+        key = self._blob_key(key)
         response = self.client.get_object(Bucket=self.bucket_name, Key=key)
         try:
             return response["Body"].read()
@@ -353,14 +357,17 @@ class AWSS3Bucket(BaseStorage):
             response["Body"].close()
 
     def delete_blob(self, key: str) -> None:
+        key = self._blob_key(key)
         self.client.delete_object(Bucket=self.bucket_name, Key=key)
 
     def list_blobs(self, prefix: str) -> Dict[str, int]:
+        namespace = self._blob_key("")
+        prefix = self._blob_key(prefix)
         result = {}
         params = {"Bucket": self.bucket_name, "Prefix": prefix}
         while True:
             response = self.client.list_objects_v2(**params)
-            result.update({item["Key"]: item["Size"] for item in response.get("Contents", [])})
+            result.update({item["Key"][len(namespace) :]: item["Size"] for item in response.get("Contents", [])})
             if not response.get("IsTruncated"):
                 return result
             params["ContinuationToken"] = response["NextContinuationToken"]

@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import ssl
+from functools import wraps
 from typing import Iterable
 from urllib.parse import quote
 
@@ -11,12 +12,36 @@ import certifi
 from yarl import URL
 
 from datadog_sync.constants import Command
+from datadog_sync.utils.resource_utils import SkipResource
 
 
 BLOBS_PREFIX = "resources/blobs/"
 MOBILE_TYPE = "synthetics_mobile_applications_versions"
 TESTS_TYPE = "synthetics_tests"
+# Test files are inline JSON at apply time; use a conservative limit until an API limit is documented.
+TEST_FILE_MAX_BYTES = 10 * 1024**2
 _CHUNK_SIZE = 8 * 1024**2
+
+
+class SyntheticsBinaryError(Exception):
+    """Safe to log at command boundaries without exposing signed URLs."""
+
+    def __init__(self, error):
+        status = getattr(error, "status", None)
+        super().__init__(f"HTTP {status}" if isinstance(status, int) else type(error).__name__)
+
+
+def sanitize_binary_errors(func):
+    @wraps(func)
+    async def wrapped(*args, **kwargs):
+        try:
+            return await func(*args, **kwargs)
+        except (SkipResource, SyntheticsBinaryError):
+            raise
+        except Exception as error:
+            raise SyntheticsBinaryError(error) from None
+
+    return wrapped
 
 
 def mobile_version_key(version_id: str) -> str:
@@ -80,8 +105,8 @@ class SyntheticsBinaries:
         except Exception as error:
             self._listing_failed = True
             self.config.logger.error(
-                "Skipping Synthetics binary staging and pruning: blob listing failed "
-                f"error={type(error).__name__}"
+                "Skipping Synthetics binary staging and pruning: blob listing failed " f"error={type(error).__name__}",
+                fatal=False,
             )
             return
         for key in sorted(self._pending):
@@ -89,18 +114,18 @@ class SyntheticsBinaries:
                 if self.existing(key):
                     continue
                 path, payload = self._pending[key]
-                response = await self.config.source_client.post(path, payload)
+                response = await self.config.source_client.post(path, payload, redact_errors=True)
                 url = response["url"] if isinstance(response, dict) else response.strip("\"'")
                 await self.stage(key, url)
             except Exception as error:
                 self.config.logger.error(
-                    f"synthetics-binaries counter=failed value=1 key={key} error={type(error).__name__}"
+                    f"synthetics-binaries counter=failed value=1 key={key} error={type(error).__name__}", fatal=False
                 )
         self._pending.clear()
 
     def _cap_exceeded(self, key):
         counter = "cap_exceeded" if self._authoritative else "cap_exceeded_stale"
-        self.config.logger.error(f"synthetics-binaries counter={counter} value=1 key={key}")
+        self.config.logger.error(f"synthetics-binaries counter={counter} value=1 key={key}", fatal=False)
 
     def existing(self, key: str) -> bool:
         self.referenced.add(key)
@@ -136,6 +161,15 @@ class SyntheticsBinaries:
                         expected = int(header) if header is not None else None
                         if expected is not None and expected < 0:
                             raise ValueError("invalid Content-Length")
+                        if (
+                            key.startswith(f"{BLOBS_PREFIX}{TESTS_TYPE}/")
+                            and expected is not None
+                            and expected > TEST_FILE_MAX_BYTES
+                        ):
+                            self.config.logger.error(
+                                f"test file exceeds {TEST_FILE_MAX_BYTES} byte limit key={key}", fatal=False
+                            )
+                            return
                         if remaining < 0 or (expected is not None and expected > remaining):
                             self._cap_exceeded(key)
                             return
@@ -145,7 +179,7 @@ class SyntheticsBinaries:
                 self.config.logger.info(f"synthetics-binaries counter=staged value=1 key={key} bytes={size}")
         except Exception as error:
             self.config.logger.error(
-                f"synthetics-binaries counter=failed value=1 key={key} error={type(error).__name__}"
+                f"synthetics-binaries counter=failed value=1 key={key} error={type(error).__name__}", fatal=False
             )
 
     async def _stream(self, key, response, expected, remaining):
@@ -182,6 +216,11 @@ class SyntheticsBinaries:
         try:
             async for chunk in response.content.iter_chunked(_CHUNK_SIZE):
                 size += len(chunk)
+                if key.startswith(f"{BLOBS_PREFIX}{TESTS_TYPE}/") and size > TEST_FILE_MAX_BYTES:
+                    self.config.logger.error(
+                        f"test file exceeds {TEST_FILE_MAX_BYTES} byte limit key={key}", fatal=False
+                    )
+                    raise ValueError("test file size limit exceeded")
                 if size > remaining:
                     self._cap_exceeded(key)
                     raise ValueError("binary cap exceeded")

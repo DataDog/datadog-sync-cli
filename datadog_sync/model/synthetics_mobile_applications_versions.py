@@ -17,7 +17,7 @@ from datadog_sync.utils.base_resource import BaseResource, ResourceConfig
 from datadog_sync.model.synthetics_mobile_applications import _read_shared_mobile_resource
 from datadog_sync.utils.custom_client import CustomClient
 from datadog_sync.utils.resource_utils import SkipResource
-from datadog_sync.utils.synthetics_binaries import get_stager, mobile_version_key
+from datadog_sync.utils.synthetics_binaries import get_stager, mobile_version_key, sanitize_binary_errors
 
 
 SHARED_MOBILE_APPLICATION_VERSIONS = {
@@ -90,6 +90,7 @@ class SyntheticsMobileApplicationsVersions(BaseResource):
     async def pre_apply_hook(self) -> None:
         pass
 
+    @sanitize_binary_errors
     async def _create_mobile_version(self, _id: str, resource: Dict) -> Tuple[str, str]:
         """
         Before creating the version we need to upload the mobile applicaiton
@@ -136,7 +137,9 @@ class SyntheticsMobileApplicationsVersions(BaseResource):
         # get multipart presigned urls
         destination_application_id = resource["application_id"]
         resp = await self.config.destination_client.post(
-            self.applications_path + f"/{destination_application_id}/multipart-presigned-urls", parts
+            self.applications_path + f"/{destination_application_id}/multipart-presigned-urls",
+            parts,
+            redact_errors=True,
         )
 
         file_name = resp["file_name"]
@@ -177,9 +180,6 @@ class SyntheticsMobileApplicationsVersions(BaseResource):
                         raise SkipResource(
                             _id, self.resource_type, f"Could not upload mobile application: HTTP {response.status}"
                         )
-        except Exception as err:
-            self.config.logger.error(f"Error during mobile app upload: {type(err).__name__}")
-            raise err
         finally:
             await session.close()
         self.config.logger.debug("all parts uploaded")
@@ -191,7 +191,9 @@ class SyntheticsMobileApplicationsVersions(BaseResource):
             "parts": complete_parts,
         }
         _ = await self.config.destination_client.post(
-            self.applications_path + f"/{destination_application_id}/multipart-upload-complete", body
+            self.applications_path + f"/{destination_application_id}/multipart-upload-complete",
+            body,
+            redact_errors=True,
         )
         self.config.logger.debug("mobile app upload completed")
         return file_name, destination_application_id
@@ -199,10 +201,13 @@ class SyntheticsMobileApplicationsVersions(BaseResource):
     def _legacy_trust_env(self):
         return self.config.source_client.trust_env
 
+    @sanitize_binary_errors
     async def _download_mobile_version_legacy(self, _id):
         # get the presigned url from source
         source_client = self.config.source_client
-        presigned_download_url = await source_client.post(self.resource_config.base_path + f"/{_id}/download", {})
+        presigned_download_url = await source_client.post(
+            self.resource_config.base_path + f"/{_id}/download", {}, redact_errors=True
+        )
         presigned_download_url = presigned_download_url.replace("'", "")
 
         # download the blob the blob
@@ -221,7 +226,9 @@ class SyntheticsMobileApplicationsVersions(BaseResource):
                 data = self.config.state.blob_storage.get(Origin.SOURCE, resource_types=["synthetics_tests"])
                 tests = data.source.get("synthetics_tests", {})
             except Exception as error:
-                self.config.logger.warning(f"Cannot stage mobile binaries: source tests unavailable: {error}")
+                self.config.logger.warning(
+                    f"Cannot stage mobile binaries: source tests unavailable: {type(error).__name__}"
+                )
                 return
             self.config._synthetics_binary_source_tests = tests
         if not tests:
