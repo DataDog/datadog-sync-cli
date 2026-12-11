@@ -2,6 +2,8 @@
 
 import asyncio
 import base64
+from collections import defaultdict
+from copy import deepcopy
 import hashlib
 from pathlib import PureWindowsPath
 from types import SimpleNamespace
@@ -257,6 +259,114 @@ def test_only_referenced_version_is_staged(reference_type, reference_id, expecte
     with patch.object(SyntheticsMobileApplicationsVersions, "stage_version", new_callable=AsyncMock) as stage:
         asyncio.run(model.import_resource(resource=payload))
     assert [call.args[0] for call in stage.call_args_list] == [expected]
+    assert payload["mobileApplicationsVersions"] == [expected]
+
+
+@pytest.mark.parametrize("reference_type,reference_id,selected", [("latest", "app", "v2"), ("version", "v1", "v1")])
+def test_mobile_import_versions_and_test_apply_only_require_referenced_version(
+    tmp_path, reference_type, reference_id, selected
+):
+    from datadog_sync.utils.resources_handler import ResourcesHandler
+
+    module = staging_module()
+    cfg = config(LocalFile(source_resources_path=str(tmp_path)))
+    cfg.skip_failed_resource_connections = False
+    cfg.state.source = defaultdict(dict)
+    cfg.state.destination = defaultdict(dict)
+    tests = SyntheticsTests(cfg)
+    versions = SyntheticsMobileApplicationsVersions(cfg)
+    tests.versions = [
+        {"id": "v1", "application_id": "app", "is_latest": False},
+        {"id": "v2", "application_id": "app", "is_latest": True},
+    ]
+    payload = {
+        "public_id": "test",
+        "monitor_id": 1,
+        "type": "mobile",
+        "options": {
+            "mobileApplication": {"applicationId": "app", "referenceId": reference_id, "referenceType": reference_type}
+        },
+    }
+    cfg.source_client.get.return_value = payload
+    cfg.source_client.post.return_value = "https://download"
+    stager = module.get_stager(cfg)
+    with patch.object(module.aiohttp, "ClientSession", return_value=session_for(Response([b"app"], 3))):
+        imported_id, imported = asyncio.run(tests.import_resource(resource=payload))
+        for version in tests.versions:
+            version_id, resource = asyncio.run(versions.import_resource(resource=deepcopy(version)))
+            cfg.state.source[module.MOBILE_TYPE][version_id] = resource
+        asyncio.run(stager.flush_import({module.TESTS_TYPE, module.MOBILE_TYPE}))
+    cfg.source_client.post.assert_awaited_once_with(
+        f"/api/unstable/synthetics/mobile/applications/versions/{selected}/download", {}
+    )
+    unreferenced = "v1" if selected == "v2" else "v2"
+    assert cfg.state.blob_storage.blob_size(module.mobile_version_key(unreferenced)) is None
+    assert not cfg.state.destination
+
+    cfg.command = Command.SYNC.value
+    cfg.source_client.reset_mock()
+    cfg.state.source[module.TESTS_TYPE][imported_id] = imported
+    cfg.state.destination["synthetics_mobile_applications"]["app"] = {"id": "dest-app"}
+    cfg.resources = {module.TESTS_TYPE: tests, module.MOBILE_TYPE: versions}
+    handler = object.__new__(ResourcesHandler)
+    handler.config = cfg
+    handler.worker = MagicMock()
+    handler.sorter = MagicMock()
+    handler._emit = MagicMock()
+    tests._send_action_metrics = AsyncMock()
+    versions._send_action_metrics = AsyncMock()
+    response = Response([])
+    response.headers = {"Etag": '"etag"'}
+    response.read = AsyncMock(return_value=b"")
+    session = MagicMock()
+    session.put.return_value = response
+    session.close = AsyncMock()
+    cfg.destination_client.post.side_effect = [
+        {
+            "file_name": "app",
+            "multipart_presigned_urls_params": {"upload_id": "upload", "key": "key", "urls": {"1": "url"}},
+        },
+        {},
+        {"id": "dest-version", "application_id": "dest-app"},
+        {"public_id": "dest-test", "type": "mobile"},
+    ]
+
+    async def apply():
+        for version_id in cfg.state.source[module.MOBILE_TYPE]:
+            await handler._apply_resource_cb((module.MOBILE_TYPE, version_id))
+        await handler._apply_resource_cb((module.TESTS_TYPE, imported_id))
+
+    with patch.object(module.aiohttp, "ClientSession", return_value=session):
+        asyncio.run(apply())
+    assert set(cfg.state.destination[module.MOBILE_TYPE]) == {selected}
+    assert cfg.state.destination[module.TESTS_TYPE][imported_id]["public_id"] == "dest-test"
+    assert session.put.call_count == 1
+    assert cfg.destination_client.post.call_count == 4
+    test_body = cfg.destination_client.post.call_args.args[1]
+    assert "mobileApplicationsVersions" not in test_body
+    assert test_body["options"]["mobileApplication"]["applicationId"] == "dest-app"
+    cfg.source_client.get.assert_not_called()
+    cfg.source_client.post.assert_not_called()
+
+
+def test_flag_off_mobile_import_keeps_all_version_dependencies():
+    cfg = config(MagicMock())
+    cfg.stage_synthetics_binaries = False
+    tests = SyntheticsTests(cfg)
+    tests.versions = [
+        {"id": "v1", "application_id": "app"},
+        {"id": "v2", "application_id": "app", "is_latest": True},
+    ]
+    payload = {
+        "public_id": "test",
+        "monitor_id": 1,
+        "type": "mobile",
+        "options": {"mobileApplication": {"applicationId": "app", "referenceType": "latest"}},
+    }
+    cfg.source_client.get.return_value = payload
+    _, imported = asyncio.run(tests.import_resource(resource=payload))
+    assert set(imported["mobileApplicationsVersions"]) == {"v1", "v2"}
+    assert cfg.state.blob_storage.mock_calls == []
 
 
 def test_gcs_blob_api_and_abort():
@@ -670,6 +780,7 @@ def test_unresolvable_latest_warns_without_failing_import(tmp_path):
     key = module.mobile_version_key("previous-latest")
     storage.put_blob(key, [b"existing"])
     cfg = config(storage)
+    cfg.synthetics_binaries_max_bytes = len(b"existing")
     model = SyntheticsTests(cfg)
     model.versions = []
     payload = {
@@ -685,6 +796,13 @@ def test_unresolvable_latest_warns_without_failing_import(tmp_path):
     stage.assert_not_called()
     cfg.logger.warning.assert_called_once()
     stager = module.get_stager(cfg)
+    new = module.mobile_version_key("new")
+    asyncio.run(SyntheticsMobileApplicationsVersions(cfg).stage_version("new"))
+    cfg.source_client.post.return_value = "https://download"
+    with patch.object(module.aiohttp, "ClientSession", return_value=session_for(Response([b"new"], 3))):
+        asyncio.run(stager.flush_import({module.TESTS_TYPE, module.MOBILE_TYPE}))
+    assert storage.blob_size(new) is None
+    assert "cap_exceeded" in str(cfg.logger.error.call_args_list)
     with patch.object(storage, "delete_blob", wraps=storage.delete_blob) as delete:
         stager.prune_import({module.TESTS_TYPE, module.MOBILE_TYPE})
     delete.assert_not_called()

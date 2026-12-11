@@ -254,6 +254,7 @@ class SyntheticsTests(BaseResource):
                         referenced = []
                 else:
                     referenced = [mobile["referenceId"]]
+                resource["mobileApplicationsVersions"] = referenced
                 versions_model = SyntheticsMobileApplicationsVersions(self.config)
                 for version_id in referenced:
                     await versions_model.stage_version(version_id)

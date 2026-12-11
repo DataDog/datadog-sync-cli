@@ -69,8 +69,12 @@ class SyntheticsBinaries:
     async def flush_import(self, authoritative_types) -> None:
         if self.config.command != Command.IMPORT.value or self._listing_failed:
             return
-        # Partial imports cannot identify stale blobs, so they count every stored byte against the cap.
-        self._authoritative = {MOBILE_TYPE, TESTS_TYPE}.issubset(authoritative_types)
+        # Count stale bytes unless this import can safely prune them.
+        self._authoritative = (
+            {MOBILE_TYPE, TESTS_TYPE}.issubset(authoritative_types)
+            and not self.unresolved_references
+            and not self._listing_failed
+        )
         try:
             self._list_blobs()
         except Exception as error:
