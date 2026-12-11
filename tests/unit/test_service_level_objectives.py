@@ -158,7 +158,9 @@ class TestSLOConnectResources:
         mock_config.state.source = defaultdict(dict)
         mock_config.state.destination = defaultdict(dict)
         mock_config.state.ensure_resource_loaded = MagicMock()
-        mock_config.state.ensure_resource_type_loaded = MagicMock()
+        mock_config.state.synthetics_test_keys.side_effect = (
+            lambda origin: getattr(mock_config.state, origin.value)["synthetics_tests"]
+        )
         mock_config.skip_failed_resource_connections = False
         mock_config.logger = MagicMock()
         return ServiceLevelObjectives(mock_config)

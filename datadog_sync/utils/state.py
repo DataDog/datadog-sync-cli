@@ -2,10 +2,12 @@
 # under the 3-clause BSD style license (see LICENSE).
 # This product includes software developed at Datadog (https://www.datadoghq.com/).
 # Copyright 2019 Datadog, Inc.
+import hashlib
+import json
 import logging
 import os
 import time
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from datadog_sync.constants import LOGGER_NAME, Origin, RESOURCE_PER_FILE
 from datadog_sync.utils.storage._base_storage import (
@@ -29,7 +31,9 @@ class State:
         self._exact_ids = kwargs.get("exact_ids", None)  # ID-targeted loading
         self._minimize_reads = self._resource_types is not None or self._exact_ids is not None
         self._ensure_attempted: set = set()  # tracks IDs attempted by ensure_resource_loaded
-        self._bulk_loaded_types: set = set()  # tracks types bulk-loaded by ensure_resource_type_loaded
+        self._bulk_loaded_types: Set[Tuple[Origin, str]] = set()
+        self._synthetics_test_keys: Dict[Origin, Optional[List[str]]] = {}
+        self._bulk_loaded_fingerprints: Dict[Tuple[Origin, str], Dict[str, bytes]] = {}
         self._authoritative_source_types: Set[str] = set()
         resource_per_file = kwargs.get(RESOURCE_PER_FILE, False)
         self._storage: BaseStorage = build_storage_backend(type_, **kwargs)
@@ -102,51 +106,63 @@ class State:
         """
         self._data.source[resource_type].clear()
 
-    def ensure_resource_type_loaded(self, resource_type: str) -> None:
-        """Bulk-load all resources of a type into state for full-scan lookups.
+    def synthetics_test_keys(self, origin: Origin) -> List[str]:
+        """List lookup keys without fetching every synthetics test's value."""
+        resource_type = "synthetics_tests"
+        if self._minimize_reads:
+            if self._storage.resource_per_file:
+                if origin not in self._synthetics_test_keys:
+                    try:
+                        filenames = self._storage.list_filenames(origin, resource_type)
+                    except NotImplementedError:
+                        self._synthetics_test_keys[origin] = None
+                    else:
+                        # Public IDs, '#' and monitor IDs are unchanged by filename sanitization.
+                        self._synthetics_test_keys[origin] = sorted(
+                            name[len(resource_type) + 1:-5] for name in filenames
+                        )
+                keys = self._synthetics_test_keys[origin]
+                if keys is not None:
+                    return list(dict.fromkeys([*getattr(self._data, origin.value).get(resource_type, {}), *keys]))
+            self.ensure_resource_type_loaded(resource_type, origin=origin)
+        return list(getattr(self._data, origin.value).get(resource_type, {}))
 
-        Some connect_id overrides scan all entries of a resource type using
-        partial key matching (endswith/startswith on compound keys).
-        In minimize-reads mode these entries may not be loaded — this method
-        fills the gap by loading the entire type from storage.
+    def ensure_resource_type_loaded(self, resource_type: str, origin: Origin = Origin.ALL) -> None:
+        """Bulk-load a type for full-scan lookups, once per requested origin.
 
-        Distinct from ensure_resource_loaded() which loads a single resource
-        by exact key. This method loads ALL resources of a type at once.
-
-        No-op when not in minimize-reads mode or when the type is already loaded.
-        The type is added to _bulk_loaded_types BEFORE loading to prevent
-        infinite retry on persistent storage failures.
-
-        Fully synchronous — safe to call from concurrent asyncio workers
-        without locking (Python GIL protects set/dict operations).
+        No-op outside minimize-reads mode. Insert-if-absent preserves run-local
+        edits. Mark origins before loading to avoid repeated storage failures.
+        Fully synchronous, so concurrent asyncio workers cannot interleave loads.
         """
-        if not self._minimize_reads or resource_type in self._bulk_loaded_types:
+        if not self._minimize_reads:
             return
-        self._bulk_loaded_types.add(resource_type)
-        log.debug("minimize-reads: bulk-loading %s for full-scan lookups", resource_type)
-        data = self._storage.get(Origin.ALL, resource_types=[resource_type])
-        src_loaded = data.source.get(resource_type, {})
-        dst_loaded = data.destination.get(resource_type, {})
-        if not src_loaded and not dst_loaded:
-            log.debug(
-                "minimize-reads: bulk-load for %s returned no data from storage",
-                resource_type,
-            )
+        if not self._storage.resource_per_file:
+            origin = Origin.ALL
+        origins = [
+            o for o in (Origin.SOURCE, Origin.DESTINATION)
+            if origin in (o, Origin.ALL) and (o, resource_type) not in self._bulk_loaded_types
+        ]
+        if not origins:
             return
-        # Insert-if-absent: never overwrite entries modified during this sync run
-        # or loaded earlier by ensure_resource_loaded.
-        for key, val in src_loaded.items():
-            if key not in self._data.source[resource_type]:
-                self._data.source[resource_type][key] = val
-        for key, val in dst_loaded.items():
-            if key not in self._data.destination[resource_type]:
-                self._data.destination[resource_type][key] = val
-        # Populate _ensure_attempted so subsequent ensure_resource_loaded() calls
-        # for bulk-loaded keys are no-ops (avoids redundant per-resource I/O).
-        for key in src_loaded:
-            self._ensure_attempted.add((resource_type, key))
-        for key in dst_loaded:
-            self._ensure_attempted.add((resource_type, key))
+        self._bulk_loaded_types.update((o, resource_type) for o in origins)
+        load_origin = Origin.ALL if len(origins) == 2 else origins[0]
+        log.debug("minimize-reads: bulk-loading %s origin=%s for full-scan lookups", resource_type, load_origin.value)
+        data = self._storage.get(load_origin, resource_types=[resource_type])
+        for o in origins:
+            loaded = getattr(data, o.value).get(resource_type, {})
+            for key, val in loaded.items():
+                entries = getattr(self._data, o.value)[resource_type]
+                if key not in entries:
+                    entries[key] = val
+                    if self._storage.resource_per_file:
+                        # Serialized snapshots detect nested in-place edits, unlike object identity.
+                        self._bulk_loaded_fingerprints.setdefault((o, resource_type), {})[key] = hashlib.blake2b(
+                            json.dumps(val, sort_keys=True).encode(), digest_size=16
+                        ).digest()
+        # A one-origin load must not suppress a later lazy load of the other side.
+        if all((o, resource_type) in self._bulk_loaded_types for o in (Origin.SOURCE, Origin.DESTINATION)):
+            for side in (self.source, self.destination):
+                self._ensure_attempted.update((resource_type, key) for key in side.get(resource_type, {}))
 
     def ensure_resource_loaded(self, resource_type: str, resource_id: str) -> None:
         """Lazily load source+destination state for one dependency resource.
@@ -176,9 +192,9 @@ class State:
         log.debug(f"minimize-reads: lazy-loading dep {resource_type}.{resource_id}")
         src, dst = self._storage.get_single(resource_type, resource_id)
         if src is not None:
-            self._data.source[resource_type][resource_id] = src
+            self._data.source[resource_type].setdefault(resource_id, src)
         if dst is not None:
-            self._data.destination[resource_type][resource_id] = dst
+            self._data.destination[resource_type].setdefault(resource_id, dst)
 
     def reload_destination(self, resource_types: List[str]) -> Dict[str, int]:
         """Re-read destination-side blobs from storage for the given types.
@@ -236,7 +252,33 @@ class State:
 
     def dump_state(self, origin: Origin = Origin.ALL) -> None:
         dump_start = time.perf_counter()
-        self._storage.put(origin, self._data)
+        data = self._data
+        # Monolithic files must retain every entry when a type is rewritten.
+        if self._minimize_reads and self._storage.resource_per_file and self._bulk_loaded_fingerprints:
+            data = StorageData()
+            for o in (Origin.SOURCE, Origin.DESTINATION):
+                for resource_type, entries in getattr(self._data, o.value).items():
+                    fingerprints = self._bulk_loaded_fingerprints.get((o, resource_type), {})
+                    if not fingerprints:
+                        getattr(data, o.value)[resource_type] = entries
+                        continue
+                    # Once changed or removed, an entry must stay writable even if later restored.
+                    for key, fingerprint in list(fingerprints.items()):
+                        try:
+                            unchanged = key in entries and hashlib.blake2b(
+                                json.dumps(entries[key], sort_keys=True).encode(), digest_size=16
+                            ).digest() == fingerprint
+                        except (TypeError, ValueError):
+                            unchanged = False
+                        if not unchanged:
+                            del fingerprints[key]
+                    # Check the full keyset before filtering out potential collision partners.
+                    skip_ids = BaseStorage._check_id_collisions(entries, resource_type)
+                    getattr(data, o.value)[resource_type] = {
+                        key: val for key, val in entries.items() if key not in skip_ids and key not in fingerprints
+                    }
+        self._storage.put(origin, data)
+        # Prune against the full in-memory source, not the filtered write view.
         pruned = self._prune_stale_files_after_put(origin)
         log.info(
             "sync-cli-timing phase=dump_state origin=%s prune_status=%s "

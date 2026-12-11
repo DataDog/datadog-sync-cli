@@ -8,7 +8,7 @@ import re
 from collections import defaultdict
 from typing import TYPE_CHECKING, Optional, List, Dict, Tuple, cast
 
-from datadog_sync.constants import LOGGER_NAME
+from datadog_sync.constants import Origin, LOGGER_NAME
 from datadog_sync.utils.base_resource import BaseResource, ResourceConfig, ResourceConnectionResult, TaggingConfig
 from datadog_sync.utils.resource_utils import (
     FAILURE_CLASS_DESTINATION_METRIC_MISSING,
@@ -240,18 +240,18 @@ class ServiceLevelObjectives(BaseResource):
         if _id in monitors:
             return monitors[_id]["id"]
 
-        self.config.state.ensure_resource_type_loaded("synthetics_tests")
-        synthetics_tests = self.config.state.destination["synthetics_tests"]
-        for k, v in synthetics_tests.items():
+        for k in self.config.state.synthetics_test_keys(Origin.DESTINATION):
             if k.endswith("#" + _id):
-                return v["monitor_id"]
+                self.config.state.ensure_resource_loaded("synthetics_tests", k)
+                v = self.config.state.destination["synthetics_tests"].get(k)
+                if v is not None:
+                    return v["monitor_id"]
         return None
 
     def _source_has_slo_monitor_dependency(self, _id: str) -> bool:
         if _id in self.config.state.source["monitors"]:
             return True
-        synthetics_tests = self.config.state.source["synthetics_tests"]
-        return any(k.endswith("#" + _id) for k in synthetics_tests)
+        return any(k.endswith("#" + _id) for k in self.config.state.synthetics_test_keys(Origin.SOURCE))
 
     def connect_id(self, key: str, r_obj: Dict, resource_to_connect: str) -> Optional[List[str]]:
         monitors = self.config.state.destination["monitors"]
@@ -263,12 +263,13 @@ class ServiceLevelObjectives(BaseResource):
             if _id in monitors:
                 r_obj[key][i] = monitors[_id]["id"]
                 continue
-            # Fall back on Synthetics and check — bulk-load the type first
-            self.config.state.ensure_resource_type_loaded("synthetics_tests")
-            synthetics_tests = self.config.state.destination["synthetics_tests"]
             found = False
-            for k, v in synthetics_tests.items():
+            for k in self.config.state.synthetics_test_keys(Origin.DESTINATION):
                 if k.endswith(_id):
+                    self.config.state.ensure_resource_loaded("synthetics_tests", k)
+                    v = self.config.state.destination["synthetics_tests"].get(k)
+                    if v is None:
+                        continue
                     r_obj[key][i] = v["monitor_id"]
                     found = True
                     break
