@@ -319,11 +319,12 @@ class Monitors(BaseResource):
                     new_id = f"{monitors[_id]['id']}"
                     r_obj[key] = re.sub(_id + r"([^#]|$)", lambda match: f"{new_id}#{match.group(1)}", r_obj[key])
                 else:
-                    # Check if it is a synthetics monitor — bulk-load the type first
-                    self.config.state.ensure_resource_type_loaded("synthetics_tests", origin=Origin.DESTINATION)
-                    synthetics_tests = self.config.state.destination["synthetics_tests"]
-                    for k, v in synthetics_tests.items():
+                    for k in self.config.state.synthetics_test_keys(Origin.DESTINATION):
                         if k.endswith(_id):
+                            self.config.state.ensure_resource_loaded("synthetics_tests", k)
+                            v = self.config.state.destination["synthetics_tests"].get(k)
+                            if v is None:
+                                continue
                             found = True
                             r_obj[key] = re.sub(
                                 _id + r"([^#]|$)", lambda match: f"{str(v['monitor_id'])}#{match.group(1)}", r_obj[key]

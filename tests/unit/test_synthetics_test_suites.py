@@ -151,6 +151,7 @@ class TestSyntheticsTestSuitesConnectId:
         mock_config = MagicMock(spec=Configuration)
         mock_config.state = MagicMock()
         mock_config.state.destination = {"synthetics_tests": dest_tests_state}
+        mock_config.state.synthetics_test_keys.return_value = dest_tests_state
         instance = SyntheticsTestSuites(mock_config)
         return instance
 

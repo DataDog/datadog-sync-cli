@@ -480,11 +480,13 @@ class SyntheticsTests(BaseResource):
                         failed_connections.append(_id)
             return failed_connections
         elif resource_to_connect == "synthetics_tests":
-            self.config.state.ensure_resource_type_loaded("synthetics_tests", origin=Origin.DESTINATION)
-            resources = self.config.state.destination[resource_to_connect]
             found = False
-            for k, v in resources.items():
+            for k in self.config.state.synthetics_test_keys(Origin.DESTINATION):
                 if k.startswith(r_obj[key]):
+                    self.config.state.ensure_resource_loaded("synthetics_tests", k)
+                    v = self.config.state.destination[resource_to_connect].get(k)
+                    if v is None:
+                        continue
                     r_obj[key] = v["public_id"]
                     found = True
                     break

@@ -2,11 +2,12 @@
 # under the 3-clause BSD style license (see LICENSE).
 # This product includes software developed at Datadog (https://www.datadoghq.com/).
 # Copyright 2019 Datadog, Inc.
+import hashlib
 import json
 import logging
 import os
 import time
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from datadog_sync.constants import LOGGER_NAME, Origin, RESOURCE_PER_FILE
 from datadog_sync.utils.storage._base_storage import (
@@ -27,7 +28,8 @@ class State:
         self._minimize_reads = self._resource_types is not None or self._exact_ids is not None
         self._ensure_attempted: set = set()  # tracks IDs attempted by ensure_resource_loaded
         self._bulk_loaded_types: Set[Tuple[Origin, str]] = set()
-        self._bulk_loaded_fingerprints: Dict[Tuple[Origin, str], Dict[str, str]] = {}
+        self._synthetics_test_keys: Dict[Origin, Optional[List[str]]] = {}
+        self._bulk_loaded_fingerprints: Dict[Tuple[Origin, str], Dict[str, bytes]] = {}
         self._authoritative_source_types: Set[str] = set()
         resource_per_file = kwargs.get(RESOURCE_PER_FILE, False)
         self._storage: BaseStorage = build_storage_backend(type_, **kwargs)
@@ -100,6 +102,27 @@ class State:
         """
         self._data.source[resource_type].clear()
 
+    def synthetics_test_keys(self, origin: Origin) -> List[str]:
+        """List lookup keys without fetching every synthetics test's value."""
+        resource_type = "synthetics_tests"
+        if self._minimize_reads:
+            if self._storage.resource_per_file:
+                if origin not in self._synthetics_test_keys:
+                    try:
+                        filenames = self._storage.list_filenames(origin, resource_type)
+                    except NotImplementedError:
+                        self._synthetics_test_keys[origin] = None
+                    else:
+                        # Public IDs, '#' and monitor IDs are unchanged by filename sanitization.
+                        self._synthetics_test_keys[origin] = sorted(
+                            name[len(resource_type) + 1:-5] for name in filenames
+                        )
+                keys = self._synthetics_test_keys[origin]
+                if keys is not None:
+                    return list(dict.fromkeys([*getattr(self._data, origin.value).get(resource_type, {}), *keys]))
+            self.ensure_resource_type_loaded(resource_type, origin=origin)
+        return list(getattr(self._data, origin.value).get(resource_type, {}))
+
     def ensure_resource_type_loaded(self, resource_type: str, origin: Origin = Origin.ALL) -> None:
         """Bulk-load a type for full-scan lookups, once per requested origin.
 
@@ -109,6 +132,8 @@ class State:
         """
         if not self._minimize_reads:
             return
+        if not self._storage.resource_per_file:
+            origin = Origin.ALL
         origins = [
             o for o in (Origin.SOURCE, Origin.DESTINATION)
             if origin in (o, Origin.ALL) and (o, resource_type) not in self._bulk_loaded_types
@@ -127,9 +152,9 @@ class State:
                     entries[key] = val
                     if self._storage.resource_per_file:
                         # Serialized snapshots detect nested in-place edits, unlike object identity.
-                        self._bulk_loaded_fingerprints.setdefault((o, resource_type), {})[key] = json.dumps(
-                            val, sort_keys=True
-                        )
+                        self._bulk_loaded_fingerprints.setdefault((o, resource_type), {})[key] = hashlib.blake2b(
+                            json.dumps(val, sort_keys=True).encode(), digest_size=16
+                        ).digest()
         # A one-origin load must not suppress a later lazy load of the other side.
         if all((o, resource_type) in self._bulk_loaded_types for o in (Origin.SOURCE, Origin.DESTINATION)):
             for side in (self.source, self.destination):
@@ -235,7 +260,13 @@ class State:
                         continue
                     # Once changed or removed, an entry must stay writable even if later restored.
                     for key, fingerprint in list(fingerprints.items()):
-                        if key not in entries or json.dumps(entries[key], sort_keys=True) != fingerprint:
+                        try:
+                            unchanged = key in entries and hashlib.blake2b(
+                                json.dumps(entries[key], sort_keys=True).encode(), digest_size=16
+                            ).digest() == fingerprint
+                        except (TypeError, ValueError):
+                            unchanged = False
+                        if not unchanged:
                             del fingerprints[key]
                     # Check the full keyset before filtering out potential collision partners.
                     skip_ids = BaseStorage._check_id_collisions(entries, resource_type)

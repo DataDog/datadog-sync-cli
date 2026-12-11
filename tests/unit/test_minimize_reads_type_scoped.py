@@ -387,6 +387,7 @@ class TestMonitorsConnectIdRegression:
         if destination_state:
             state.update(destination_state)
         mock_config.state.destination = state
+        mock_config.state.synthetics_test_keys.side_effect = lambda origin: state.get("synthetics_tests", {})
         return Monitors(mock_config)
 
     def test_composite_monitor_remaps_regular_monitor_id(self):
@@ -452,6 +453,7 @@ class TestSLOConnectIdRegression:
         if destination_state:
             state.update(destination_state)
         mock_config.state.destination = state
+        mock_config.state.synthetics_test_keys.side_effect = lambda origin: state.get("synthetics_tests", {})
         return ServiceLevelObjectives(mock_config)
 
     def test_slo_remaps_regular_monitor_id(self):
@@ -488,6 +490,7 @@ class TestSyntheticsTestSuitesConnectIdRegression:
         if destination_state:
             state.update(destination_state)
         mock_config.state.destination = state
+        mock_config.state.synthetics_test_keys.side_effect = lambda origin: state.get("synthetics_tests", {})
         return SyntheticsTestSuites(mock_config)
 
     def test_connect_id_remaps_in_full_load(self):
@@ -512,6 +515,7 @@ class TestSyntheticsGlobalVariablesConnectIdRegression:
         if destination_state:
             state.update(destination_state)
         mock_config.state.destination = state
+        mock_config.state.synthetics_test_keys.side_effect = lambda origin: state.get("synthetics_tests", {})
         return SyntheticsGlobalVariables(mock_config)
 
     def test_connect_id_remaps_in_full_load(self):
@@ -651,6 +655,18 @@ class TestEnsureResourceTypeLoaded:
         assert state.source["synthetics_tests"]["pub-id#12345"]["public_id"] == "pub-id"
         assert state.destination["synthetics_tests"]["pub-id#12345"]["public_id"] == "edited"
 
+    def test_destination_bulk_load_then_lazy_source_dump_writes_only_source(self, tmp_path):
+        self._write_synthetics(tmp_path)
+        state = self._make_state(tmp_path, resource_types=["dashboards"])
+        state.ensure_resource_type_loaded("synthetics_tests", origin=Origin.DESTINATION)
+        state.ensure_resource_loaded("synthetics_tests", "pub-id#12345")
+        with patch.object(state._storage, "put", wraps=state._storage.put) as put:
+            state.dump_state()
+        written = put.call_args.args[1]
+        assert written.source["synthetics_tests"] == state.source["synthetics_tests"]
+        assert "pub-id#12345" in written.source["synthetics_tests"]
+        assert not written.destination.get("synthetics_tests")
+
     @pytest.mark.parametrize("origin", [Origin.ALL, Origin.SOURCE, Origin.DESTINATION])
     def test_dump_excludes_unmodified_bulk_entries(self, tmp_path, origin):
         self._write_synthetics(tmp_path)
@@ -687,6 +703,55 @@ class TestEnsureResourceTypeLoaded:
             state.dump_state()
         persisted = state._storage.get(Origin.ALL)
         assert getattr(persisted, side)["synthetics_tests"] == entries
+
+    def test_bulk_fingerprints_are_16_byte_blake2b_digests(self, tmp_path):
+        import hashlib
+        import json
+
+        self._write_synthetics(tmp_path)
+        state = self._make_state(tmp_path, resource_types=["dashboards"])
+        state.ensure_resource_type_loaded("synthetics_tests", origin=Origin.DESTINATION)
+        fingerprint = state._bulk_loaded_fingerprints[(Origin.DESTINATION, "synthetics_tests")]["pub-id#12345"]
+        entry = state.destination["synthetics_tests"]["pub-id#12345"]
+        assert isinstance(fingerprint, bytes)
+        assert len(fingerprint) == 16
+        assert fingerprint == hashlib.blake2b(json.dumps(entry, sort_keys=True).encode(), digest_size=16).digest()
+
+    def test_dump_writes_bulk_entry_with_mixed_type_keys(self, tmp_path):
+        self._write_synthetics(tmp_path)
+        state = self._make_state(tmp_path, resource_types=["dashboards"])
+        state.ensure_resource_type_loaded("synthetics_tests", origin=Origin.DESTINATION)
+        entry = state.destination["synthetics_tests"]["pub-id#12345"]
+        entry["config"] = {1: "integer key", "a": "string key"}
+        with patch.object(state._storage, "put", wraps=state._storage.put) as put:
+            state.dump_state()
+        assert put.call_args.args[1].destination["synthetics_tests"]["pub-id#12345"] == entry
+        assert "pub-id#12345" not in state._bulk_loaded_fingerprints[(Origin.DESTINATION, "synthetics_tests")]
+        persisted = state._storage.get(Origin.DESTINATION)
+        assert persisted.destination["synthetics_tests"]["pub-id#12345"]["config"] == {
+            "1": "integer key", "a": "string key"
+        }
+
+    def test_dump_treats_sorted_json_value_error_as_changed(self, tmp_path):
+        import json
+
+        self._write_synthetics(tmp_path)
+        state = self._make_state(tmp_path, resource_types=["dashboards"])
+        state.ensure_resource_type_loaded("synthetics_tests", origin=Origin.DESTINATION)
+        dumps = json.dumps
+
+        def reject_sorted(value, **kwargs):
+            if kwargs.get("sort_keys"):
+                raise ValueError("cannot compare sorted JSON")
+            return dumps(value, **kwargs)
+
+        with (
+            patch("datadog_sync.utils.state.json.dumps", side_effect=reject_sorted),
+            patch.object(state._storage, "put", wraps=state._storage.put) as put,
+        ):
+            state.dump_state()
+        assert "pub-id#12345" in put.call_args.args[1].destination["synthetics_tests"]
+        assert "pub-id#12345" not in state._bulk_loaded_fingerprints[(Origin.DESTINATION, "synthetics_tests")]
 
     def test_dump_persists_revert_after_modified_entry_was_written(self, tmp_path):
         self._write_synthetics(tmp_path)
@@ -761,6 +826,31 @@ class TestEnsureResourceTypeLoaded:
         assert set(data.source["synthetics_tests"]) == {"pub-id#12345", "new"}
         assert "pub-id#12345" in data.destination["synthetics_tests"]
 
+    @pytest.mark.parametrize("lookup_names", [False, True])
+    def test_monolithic_destination_load_preserves_both_origins_on_dump(self, tmp_path, lookup_names):
+        state = self._make_state(tmp_path, resource_types=["dashboards"])
+        state._storage.resource_per_file = False
+        data = StorageData()
+        data.source["synthetics_tests"]["pub-id#12345"] = {"public_id": "pub-id", "monitor_id": 12345}
+        data.destination["synthetics_tests"]["pub-id#12345"] = {"public_id": "dest-pub-id", "monitor_id": 99999}
+        state._storage.put(Origin.ALL, data)
+        with (
+            patch.object(state._storage, "get", wraps=state._storage.get) as get,
+            patch.object(state._storage, "list_filenames", wraps=state._storage.list_filenames) as listing,
+        ):
+            if lookup_names:
+                assert state.synthetics_test_keys(Origin.DESTINATION) == ["pub-id#12345"]
+            else:
+                state.ensure_resource_type_loaded("synthetics_tests", origin=Origin.DESTINATION)
+        get.assert_called_once_with(Origin.ALL, resource_types=["synthetics_tests"])
+        listing.assert_not_called()
+        assert state.source["synthetics_tests"] == data.source["synthetics_tests"]
+        assert state.destination["synthetics_tests"] == data.destination["synthetics_tests"]
+        state.dump_state()
+        reloaded = state._storage.get(Origin.ALL)
+        assert reloaded.source["synthetics_tests"] == data.source["synthetics_tests"]
+        assert reloaded.destination["synthetics_tests"] == data.destination["synthetics_tests"]
+
     def test_dump_preserves_filename_collision_guard_with_excluded_entry(self, tmp_path):
         state = self._make_state(tmp_path, resource_types=["dashboards"])
         data = StorageData()
@@ -811,12 +901,12 @@ class TestMonitorsCompositeMinimizeReads:
         return state, Monitors(mock_config)
 
     def test_composite_monitor_remaps_synthetics_monitor_id(self, tmp_path):
-        """Composite monitor query remapped via synthetics_tests bulk-load in minimize-reads mode."""
+        """Composite monitor query remapped via synthetics_tests names in minimize-reads mode."""
         state, monitors = self._setup(tmp_path)
         r_obj = {"type": "composite", "query": "12345"}
         with patch.object(state._storage, "get", wraps=state._storage.get) as get:
             result = monitors.connect_id("query", r_obj, "monitors")
-        get.assert_called_once_with(Origin.DESTINATION, resource_types=["synthetics_tests"])
+        get.assert_not_called()
         assert r_obj["query"] == "99999"
         assert result == []
 
@@ -873,7 +963,7 @@ class TestSLOConnectIdMinimizeReads:
         r_obj = {"monitor_ids": [12345]}
         with patch.object(state._storage, "get", wraps=state._storage.get) as get:
             result = slo.connect_id("monitor_ids", r_obj, "monitors")
-        get.assert_called_once_with(Origin.DESTINATION, resource_types=["synthetics_tests"])
+        get.assert_not_called()
         assert r_obj["monitor_ids"][0] == 99999
         assert result == []
 
@@ -881,7 +971,7 @@ class TestSLOConnectIdMinimizeReads:
         state, slo = self._setup(tmp_path)
         with patch.object(state._storage, "get", wraps=state._storage.get) as get:
             assert slo._destination_monitor_id_for_slo("12345") == 99999
-        get.assert_called_once_with(Origin.DESTINATION, resource_types=["synthetics_tests"])
+        get.assert_not_called()
 
     def test_source_only_synthetics_monitor_is_failed_connection_not_stale(self, tmp_path):
         from datadog_sync.utils.resource_utils import ResourceConnectionError
@@ -895,7 +985,7 @@ class TestSLOConnectIdMinimizeReads:
         with pytest.raises(ResourceConnectionError):
             slo.connect_resources("slo-id", resource)
         assert resource["monitor_ids"] == [67890]
-        assert state.source["synthetics_tests"] == source.source["synthetics_tests"]
+        assert not state.source.get("synthetics_tests")
         with patch.object(state._storage, "put", wraps=state._storage.put) as put:
             state.dump_state()
         assert not put.call_args.args[1].source.get("synthetics_tests")
@@ -931,8 +1021,8 @@ class TestSLOConnectIdMinimizeReads:
 class TestSyntheticsTestSuitesMinimizeReads:
     """SyntheticsTestSuites connect_id remaps public_id in minimize-reads mode."""
 
-    def test_connect_id_remaps_via_startswith_after_bulk_load(self, tmp_path):
-        """connect_id remaps public_id after bulk-loading synthetics_tests."""
+    def test_connect_id_remaps_via_startswith_after_name_listing(self, tmp_path):
+        """connect_id remaps public_id after listing synthetics_tests names."""
         from datadog_sync.model.synthetics_test_suites import SyntheticsTestSuites
         from datadog_sync.utils.state import State
 
@@ -963,16 +1053,48 @@ class TestSyntheticsTestSuitesMinimizeReads:
         r_obj = {"public_id": "pub-abc"}
         with patch.object(state._storage, "get", wraps=state._storage.get) as get:
             result = suites.connect_id("public_id", r_obj, "synthetics_tests")
-        get.assert_called_once_with(Origin.DESTINATION, resource_types=["synthetics_tests"])
+        get.assert_not_called()
         assert r_obj["public_id"] == "dest-pub-abc"
         assert result == []
+
+    @pytest.mark.parametrize("listing_supported", [False, True])
+    def test_suite_lookup_dump_does_not_write_unrelated_synthetics(self, tmp_path, listing_supported):
+        from datadog_sync.model.synthetics_test_suites import SyntheticsTestSuites
+
+        helper = TestEnsureResourceTypeLoaded()
+        helper._write_synthetics(tmp_path)
+        state = helper._make_state(tmp_path, resource_types=["synthetics_test_suites"])
+        unrelated = StorageData()
+        unrelated.destination["synthetics_tests"]["unrelated#54321"] = {"public_id": "unrelated"}
+        state._storage.put(Origin.DESTINATION, unrelated)
+        config = MagicMock()
+        config.state = state
+        suite = SyntheticsTestSuites(config)
+        with patch.object(state._storage, "list_filenames", wraps=state._storage.list_filenames) as listing:
+            if not listing_supported:
+                listing.side_effect = NotImplementedError
+            obj = {"public_id": "pub-id"}
+            assert suite.connect_id("public_id", obj, "synthetics_tests") == []
+        assert obj["public_id"] == "dest-pub-id"
+        state.destination["synthetics_test_suites"]["new-suite"] = {"id": "new-suite"}
+        with patch.object(state._storage, "put", wraps=state._storage.put) as put:
+            state.dump_state()
+        written = put.call_args.args[1]
+        assert written.source["synthetics_tests"] == state.source["synthetics_tests"]
+        assert "pub-id#12345" in written.source["synthetics_tests"]
+        assert written.destination["synthetics_test_suites"] == {"new-suite": {"id": "new-suite"}}
+        expected = {"pub-id#12345"} if listing_supported else set()
+        assert set(written.destination.get("synthetics_tests", {})) == expected
+        assert state._storage.get(Origin.DESTINATION).destination["synthetics_tests"]["unrelated#54321"] == {
+            "public_id": "unrelated"
+        }
 
 
 class TestSyntheticsGlobalVariablesMinimizeReads:
     """SyntheticsGlobalVariables connect_id remaps via startswith in minimize-reads mode."""
 
-    def test_connect_id_remaps_via_startswith_after_bulk_load(self, tmp_path):
-        """connect_id remaps value after bulk-loading synthetics_tests."""
+    def test_connect_id_remaps_via_startswith_after_name_listing(self, tmp_path):
+        """connect_id remaps value after listing synthetics_tests names."""
         from datadog_sync.model.synthetics_global_variables import SyntheticsGlobalVariables
         from datadog_sync.utils.state import State
 
@@ -1003,7 +1125,7 @@ class TestSyntheticsGlobalVariablesMinimizeReads:
         r_obj = {"formula": "pub-abc"}
         with patch.object(state._storage, "get", wraps=state._storage.get) as get:
             result = gvars.connect_id("formula", r_obj, "synthetics_tests")
-        get.assert_called_once_with(Origin.DESTINATION, resource_types=["synthetics_tests"])
+        get.assert_not_called()
         assert r_obj["formula"] == "dest-pub-abc"
         assert result == []
 
@@ -1021,6 +1143,7 @@ class TestSyntheticsTestsConnectIdRegression:
         if destination_state:
             state.update(destination_state)
         mock_config.state.destination = state
+        mock_config.state.synthetics_test_keys.side_effect = lambda origin: state.get("synthetics_tests", {})
         return SyntheticsTests(mock_config)
 
     def test_connect_id_remaps_subtest_public_id_in_full_load(self):
@@ -1063,8 +1186,8 @@ class TestSyntheticsTestsConnectIdRegression:
 class TestSyntheticsTestsSelfRefMinimizeReads:
     """SyntheticsTests self-referential connect_id remaps subtestPublicId in minimize-reads mode."""
 
-    def test_connect_id_remaps_subtest_after_bulk_load(self, tmp_path):
-        """connect_id remaps subtestPublicId after bulk-loading synthetics_tests in minimize-reads mode."""
+    def test_connect_id_remaps_subtest_after_name_listing(self, tmp_path):
+        """connect_id remaps subtestPublicId after listing synthetics_tests names in minimize-reads mode."""
         from datadog_sync.model.synthetics_tests import SyntheticsTests
         from datadog_sync.utils.state import State
 
@@ -1098,12 +1221,12 @@ class TestSyntheticsTestsSelfRefMinimizeReads:
         r_obj = {"subtestPublicId": "pub-abc"}
         with patch.object(state._storage, "get", wraps=state._storage.get) as get:
             result = st.connect_id("subtestPublicId", r_obj, "synthetics_tests")
-        get.assert_called_once_with(Origin.DESTINATION, resource_types=["synthetics_tests"])
+        get.assert_not_called()
         assert r_obj["subtestPublicId"] == "dest-pub-abc"
         assert result == []
 
-    def test_subtest_missing_after_bulk_load_returns_failed(self, tmp_path):
-        """connect_id returns failed connection when subtest is absent even after bulk-load."""
+    def test_subtest_missing_after_name_listing_returns_failed(self, tmp_path):
+        """connect_id returns failed connection when subtest is absent from the name listing."""
         from datadog_sync.model.synthetics_tests import SyntheticsTests
         from datadog_sync.utils.state import State
 
@@ -1151,3 +1274,123 @@ class TestSyntheticsTestsSelfRefMinimizeReads:
         r_obj = {"locations": []}  # empty list — for loop never runs
         st.connect_id("locations", r_obj, "synthetics_private_locations")
         assert (Origin.DESTINATION, "synthetics_tests") not in state._bulk_loaded_types
+
+
+class TestSyntheticsNameLookups:
+    @pytest.mark.parametrize("caller", ["monitors", "slo_connect", "slo_helper", "subtest", "suites", "globals"])
+    def test_destination_lookup_lists_once_and_loads_only_match(self, tmp_path, caller):
+        from datadog_sync.model.monitors import Monitors
+        from datadog_sync.model.service_level_objectives import ServiceLevelObjectives
+        from datadog_sync.model.synthetics_global_variables import SyntheticsGlobalVariables
+        from datadog_sync.model.synthetics_test_suites import SyntheticsTestSuites
+        from datadog_sync.model.synthetics_tests import SyntheticsTests
+
+        helper = TestEnsureResourceTypeLoaded()
+        helper._write_synthetics(tmp_path)
+        state = helper._make_state(tmp_path, resource_types=["dashboards"])
+        unrelated = StorageData()
+        unrelated.destination["synthetics_tests"]["other#54321"] = {"public_id": "other", "monitor_id": 54321}
+        state._storage.put(Origin.DESTINATION, unrelated)
+        config = MagicMock()
+        config.state = state
+        with (
+            patch.object(state._storage, "get", wraps=state._storage.get) as get,
+            patch.object(state._storage, "list_filenames", wraps=state._storage.list_filenames) as listing,
+            patch.object(state._storage, "get_single", wraps=state._storage.get_single) as single,
+        ):
+            for _ in range(2):
+                if caller == "monitors":
+                    obj = {"type": "composite", "query": "12345"}
+                    assert Monitors(config).connect_id("query", obj, "monitors") == []
+                    assert obj["query"] == "99999"
+                elif caller == "slo_connect":
+                    obj = {"monitor_ids": [12345]}
+                    assert ServiceLevelObjectives(config).connect_id("monitor_ids", obj, "monitors") == []
+                    assert obj["monitor_ids"] == [99999]
+                elif caller == "slo_helper":
+                    assert ServiceLevelObjectives(config)._destination_monitor_id_for_slo("12345") == 99999
+                else:
+                    model, key = {
+                        "subtest": (SyntheticsTests, "subtestPublicId"),
+                        "suites": (SyntheticsTestSuites, "public_id"),
+                        "globals": (SyntheticsGlobalVariables, "parse_test_public_id"),
+                    }[caller]
+                    obj = {key: "pub-id"}
+                    assert model(config).connect_id(key, obj, "synthetics_tests") == []
+                    assert obj[key] == "dest-pub-id"
+            get.assert_not_called()
+            listing.assert_called_once_with(Origin.DESTINATION, "synthetics_tests")
+        synthetics_calls = [c for c in single.call_args_list if c.args[0] == "synthetics_tests"]
+        assert len(synthetics_calls) == 1
+        assert synthetics_calls[0].args == ("synthetics_tests", "pub-id#12345")
+        assert set(state.destination["synthetics_tests"]) == {"pub-id#12345"}
+
+    def test_source_dependency_uses_names_without_fetching_values(self, tmp_path):
+        from datadog_sync.model.service_level_objectives import ServiceLevelObjectives
+
+        helper = TestEnsureResourceTypeLoaded()
+        helper._write_synthetics(tmp_path)
+        state = helper._make_state(tmp_path, resource_types=["dashboards"])
+        config = MagicMock()
+        config.state = state
+        slo = ServiceLevelObjectives(config)
+        with (
+            patch.object(state._storage, "get", wraps=state._storage.get) as get,
+            patch.object(state._storage, "get_single", wraps=state._storage.get_single) as single,
+            patch.object(state._storage, "list_filenames", wraps=state._storage.list_filenames) as listing,
+        ):
+            assert slo._source_has_slo_monitor_dependency("12345")
+            assert not slo._source_has_slo_monitor_dependency("2345")
+            assert not slo._source_has_slo_monitor_dependency("missing")
+        get.assert_not_called()
+        single.assert_not_called()
+        listing.assert_called_once_with(Origin.SOURCE, "synthetics_tests")
+        assert not state.source.get("synthetics_tests")
+
+    def test_name_listing_includes_new_in_memory_keys(self, tmp_path):
+        helper = TestEnsureResourceTypeLoaded()
+        helper._write_synthetics(tmp_path)
+        state = helper._make_state(tmp_path, resource_types=["dashboards"])
+        assert "pub-id#12345" in state.synthetics_test_keys(Origin.DESTINATION)
+        state.destination["synthetics_tests"]["new#67890"] = {"public_id": "new"}
+        assert set(state.synthetics_test_keys(Origin.DESTINATION)) == {"pub-id#12345", "new#67890"}
+        assert set(state.synthetics_test_keys(Origin.SOURCE)) == {"pub-id#12345"}
+
+    @pytest.mark.parametrize("origin", [Origin.SOURCE, Origin.DESTINATION])
+    def test_unavailable_name_listing_falls_back_to_scoped_bulk_load(self, tmp_path, origin):
+        helper = TestEnsureResourceTypeLoaded()
+        helper._write_synthetics(tmp_path)
+        state = helper._make_state(tmp_path, resource_types=["dashboards"])
+        with (
+            patch.object(state._storage, "list_filenames", side_effect=NotImplementedError) as listing,
+            patch.object(state._storage, "get", wraps=state._storage.get) as get,
+        ):
+            for _ in range(2):
+                assert list(state.synthetics_test_keys(origin)) == ["pub-id#12345"]
+        listing.assert_called_once_with(origin, "synthetics_tests")
+        get.assert_called_once_with(origin, resource_types=["synthetics_tests"])
+
+
+    def test_full_load_name_lookup_uses_memory_without_storage_io(self, tmp_path):
+        helper = TestEnsureResourceTypeLoaded()
+        helper._write_synthetics(tmp_path)
+        state = helper._make_state(tmp_path)
+        with (
+            patch.object(state._storage, "get", side_effect=AssertionError("unexpected bulk load")),
+            patch.object(state._storage, "list_filenames", side_effect=AssertionError("unexpected listing")),
+        ):
+            for origin in (Origin.SOURCE, Origin.DESTINATION):
+                assert state.synthetics_test_keys(origin) == ["pub-id#12345"]
+
+    def test_subtest_with_listed_but_missing_blob_returns_failed(self, tmp_path):
+        from datadog_sync.model.synthetics_tests import SyntheticsTests
+
+        state = TestEnsureResourceTypeLoaded()._make_state(tmp_path, resource_types=["dashboards"])
+        config = MagicMock()
+        config.state = state
+        with patch.object(
+            state._storage, "list_filenames", return_value={"synthetics_tests.deleted#12345.json"}
+        ):
+            obj = {"subtestPublicId": "deleted"}
+            assert SyntheticsTests(config).connect_id("subtestPublicId", obj, "synthetics_tests") == ["deleted"]
+        assert not state.destination.get("synthetics_tests")
