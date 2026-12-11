@@ -405,8 +405,8 @@ class SyntheticsTests(BaseResource):
         """Download files from source and inject content inline.
 
         The create/update API stores the file in R2 and generates a new
-        bucketKey for the destination.  Files whose download fails are
-        removed from the list so the API never receives an invalid entry.
+        bucketKey for the destination. Staged-file failures skip the test;
+        legacy download failures remove the file from the payload.
         """
         for files_list, _prefix in self._get_file_lists_with_bucket_keys(resource):
             to_remove = []
@@ -423,6 +423,10 @@ class SyntheticsTests(BaseResource):
                 except SkipResource:
                     raise
                 except Exception as e:
+                    if getattr(self.config, "stage_synthetics_binaries", False) is True:
+                        raise SkipResource(
+                            source_public_id, self.resource_type, f"staged file unavailable: {type(e).__name__}"
+                        ) from None
                     self.config.logger.error(
                         f"Failed to download file {bucket_key} from source test {source_public_id}; "
                         f"removing file from payload. Error: {type(e).__name__}"

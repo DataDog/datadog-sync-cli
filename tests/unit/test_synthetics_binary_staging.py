@@ -670,6 +670,55 @@ def test_test_apply_missing_file_never_calls_source(action, tmp_path, monkeypatc
     cfg.destination_client.put.assert_not_called()
 
 
+@pytest.mark.parametrize("action", ["create_resource", "update_resource"])
+@pytest.mark.parametrize("failure", ["size", "read", "missing_after_size", "decode"])
+def test_test_apply_staged_file_failure_skips_without_destination_write(action, failure, caplog):
+    secret = "https://storage.invalid/file?signature=private-signature"
+    storage = MagicMock()
+    storage.blob_size.return_value = 4
+    storage.read_blob_range.return_value = secret.encode()
+    if failure == "size":
+        storage.blob_size.side_effect = RuntimeError(secret)
+    elif failure == "read":
+        storage.read_blob_range.side_effect = OSError(secret)
+    elif failure == "missing_after_size":
+        storage.read_blob_range.side_effect = FileNotFoundError(secret)
+    cfg = config(storage)
+    cfg.state.destination = {"synthetics_tests": {"test#1": {"public_id": "dest"}}}
+    model = SyntheticsTests(cfg)
+    attachment = {"bucketKey": "key"}
+    payload = {"type": "api", "config": {"request": {"files": [attachment]}}}
+    error_type = {
+        "size": "RuntimeError",
+        "read": "OSError",
+        "missing_after_size": "FileNotFoundError",
+        "decode": "JSONDecodeError",
+    }[failure]
+    with pytest.raises(SkipResource, match=f"staged file unavailable: {error_type}") as caught:
+        asyncio.run(getattr(model, action)("test#1", payload))
+    assert caught.value.__suppress_context__
+    assert payload["config"]["request"]["files"] == [{"bucketKey": "key"}]
+    cfg.source_client.post.assert_not_called()
+    cfg.source_client.get.assert_not_called()
+    cfg.destination_client.post.assert_not_called()
+    cfg.destination_client.put.assert_not_called()
+    assert "https://" not in str(caught.value)
+    assert "private-signature" not in str(caught.value)
+    assert "https://" not in caplog.text + str(cfg.logger.mock_calls)
+    assert "private-signature" not in caplog.text + str(cfg.logger.mock_calls)
+
+
+def test_test_files_legacy_failure_still_removes_attachment():
+    cfg = config(MagicMock())
+    cfg.stage_synthetics_binaries = False
+    model = SyntheticsTests(cfg)
+    payload = {"config": {"request": {"files": [{"bucketKey": "key"}]}}}
+    with patch.object(model, "_download_file_legacy", side_effect=OSError("unavailable")):
+        asyncio.run(model._replicate_files("test", payload))
+    assert payload["config"]["request"]["files"] == []
+    cfg.logger.error.assert_called_once()
+
+
 def test_blob_key_untrusted_ids_cannot_escape_prefix():
     module = staging_module()
     assert module.mobile_version_key("../../secret") == (
