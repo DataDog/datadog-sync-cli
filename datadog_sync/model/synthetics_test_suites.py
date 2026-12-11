@@ -6,6 +6,7 @@
 from __future__ import annotations
 from typing import TYPE_CHECKING, Optional, List, Dict, Tuple
 
+from datadog_sync.constants import Origin
 from datadog_sync.utils.base_resource import BaseResource, ResourceConfig, TaggingConfig
 
 if TYPE_CHECKING:
@@ -98,7 +99,7 @@ class SyntheticsTestSuites(BaseResource):
 
     def connect_id(self, key: str, r_obj: Dict, resource_to_connect: str) -> Optional[List[str]]:
         if resource_to_connect == "synthetics_tests":
-            self.config.state.ensure_resource_type_loaded("synthetics_tests")
+            self.config.state.ensure_resource_type_loaded("synthetics_tests", origin=Origin.DESTINATION)
             resources = self.config.state.destination[resource_to_connect]
             failed_connections = []
             source_public_id = str(r_obj[key])

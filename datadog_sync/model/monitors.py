@@ -9,7 +9,7 @@ import logging
 import re
 from typing import TYPE_CHECKING, Optional, List, Dict, Tuple, cast
 
-from datadog_sync.constants import LOGGER_NAME
+from datadog_sync.constants import Origin, LOGGER_NAME
 from datadog_sync.utils.base_resource import BaseResource, ResourceConfig, ResourceConnectionResult, TaggingConfig
 from datadog_sync.utils.custom_client import PaginationConfig
 from datadog_sync.utils.resource_utils import CustomClientHTTPError, SkipResource, find_attr
@@ -320,7 +320,7 @@ class Monitors(BaseResource):
                     r_obj[key] = re.sub(_id + r"([^#]|$)", lambda match: f"{new_id}#{match.group(1)}", r_obj[key])
                 else:
                     # Check if it is a synthetics monitor — bulk-load the type first
-                    self.config.state.ensure_resource_type_loaded("synthetics_tests")
+                    self.config.state.ensure_resource_type_loaded("synthetics_tests", origin=Origin.DESTINATION)
                     synthetics_tests = self.config.state.destination["synthetics_tests"]
                     for k, v in synthetics_tests.items():
                         if k.endswith(_id):

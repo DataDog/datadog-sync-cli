@@ -8,7 +8,7 @@ import re
 from collections import defaultdict
 from typing import TYPE_CHECKING, Optional, List, Dict, Tuple, cast
 
-from datadog_sync.constants import LOGGER_NAME
+from datadog_sync.constants import Origin, LOGGER_NAME
 from datadog_sync.utils.base_resource import BaseResource, ResourceConfig, ResourceConnectionResult, TaggingConfig
 from datadog_sync.utils.resource_utils import (
     FAILURE_CLASS_DESTINATION_METRIC_MISSING,
@@ -240,7 +240,7 @@ class ServiceLevelObjectives(BaseResource):
         if _id in monitors:
             return monitors[_id]["id"]
 
-        self.config.state.ensure_resource_type_loaded("synthetics_tests")
+        self.config.state.ensure_resource_type_loaded("synthetics_tests", origin=Origin.DESTINATION)
         synthetics_tests = self.config.state.destination["synthetics_tests"]
         for k, v in synthetics_tests.items():
             if k.endswith("#" + _id):
@@ -250,6 +250,7 @@ class ServiceLevelObjectives(BaseResource):
     def _source_has_slo_monitor_dependency(self, _id: str) -> bool:
         if _id in self.config.state.source["monitors"]:
             return True
+        self.config.state.ensure_resource_type_loaded("synthetics_tests", origin=Origin.SOURCE)
         synthetics_tests = self.config.state.source["synthetics_tests"]
         return any(k.endswith("#" + _id) for k in synthetics_tests)
 
@@ -264,7 +265,7 @@ class ServiceLevelObjectives(BaseResource):
                 r_obj[key][i] = monitors[_id]["id"]
                 continue
             # Fall back on Synthetics and check — bulk-load the type first
-            self.config.state.ensure_resource_type_loaded("synthetics_tests")
+            self.config.state.ensure_resource_type_loaded("synthetics_tests", origin=Origin.DESTINATION)
             synthetics_tests = self.config.state.destination["synthetics_tests"]
             found = False
             for k, v in synthetics_tests.items():
