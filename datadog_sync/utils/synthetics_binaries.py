@@ -59,7 +59,7 @@ class SyntheticsBinaries:
 
     def _list_blobs(self):
         if self._blobs is None:
-            # Cap and prune assume one IMPORT per org; managed-sync holds the per-org dispatch lock.
+            # Cap and prune assume one IMPORT per organization; callers must serialize imports.
             self._blobs = self.storage.list_blobs(BLOBS_PREFIX)
             self._total = sum(
                 size for key, size in self._blobs.items() if not self._authoritative or key in self.referenced
