@@ -6,8 +6,10 @@
 import json
 import logging
 import time
+import base64
+import uuid
 from collections import defaultdict
-from typing import Dict, Optional, Set, Tuple
+from typing import Dict, Iterable, Optional, Set, Tuple
 
 from azure.core.exceptions import ResourceNotFoundError
 from azure.storage.blob import BlobServiceClient, ContainerClient
@@ -284,3 +286,49 @@ class AzureBlobContainer(BaseStorage):
         dst_data = dst_obj.get(resource_id) if dst_obj else None
 
         return src_data, dst_data
+
+    def blob_size(self, key: str) -> Optional[int]:
+        key = self._blob_key(key)
+        try:
+            return self.container_client.get_blob_client(key).get_blob_properties().size
+        except ResourceNotFoundError:
+            return None
+
+    def put_blob(self, key: str, chunks: Iterable[bytes]) -> int:
+        key = self._blob_key(key)
+        blob = self.container_client.get_blob_client(key)
+        blocks = []
+        size = 0
+        # No abort needed: Azure garbage-collects uncommitted blocks after about seven days.
+        upload = uuid.uuid4().hex
+        for chunk in chunks:
+            block = base64.b64encode(f"{upload}-{len(blocks):08d}".encode()).decode()
+            blob.stage_block(block_id=block, data=chunk, length=len(chunk))
+            blocks.append(block)
+            size += len(chunk)
+        blob.commit_block_list(blocks)
+        return size
+
+    def read_blob_range(self, key: str, start: int, end: int) -> bytes:
+        key = self._blob_key(key)
+        if end < start:
+            return b""
+        return self.container_client.download_blob(key, offset=start, length=end - start + 1).readall()
+
+    def read_blob(self, key: str) -> bytes:
+        key = self._blob_key(key)
+        return self.container_client.download_blob(key).readall()
+
+    def delete_blob(self, key: str) -> None:
+        key = self._blob_key(key)
+        try:
+            self.container_client.delete_blob(key)
+        except ResourceNotFoundError:
+            pass
+
+    def list_blobs(self, prefix: str) -> Dict[str, int]:
+        namespace = self._blob_key("")
+        prefix = self._blob_key(prefix)
+        return {
+            blob.name[len(namespace) :]: blob.size for blob in self.container_client.list_blobs(name_starts_with=prefix)
+        }

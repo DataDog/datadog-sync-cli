@@ -89,6 +89,30 @@ class StorageData:
 class BaseStorage(ABC):
     """Base class for storage"""
 
+    def _blob_key(self, key: str) -> str:
+        return f"{self.source_resources_path.rstrip('/')}/{key}"
+
+    def blob_size(self, key: str) -> Optional[int]:
+        raise NotImplementedError
+
+    def put_blob(self, key: str, chunks: Iterable[bytes]) -> int:
+        """Publish atomically after exhausting chunks successfully; return bytes written."""
+        raise NotImplementedError
+
+    def read_blob_range(self, key: str, start: int, end: int) -> bytes:
+        """Read an inclusive byte range."""
+        raise NotImplementedError
+
+    def read_blob(self, key: str) -> bytes:
+        raise NotImplementedError
+
+    def delete_blob(self, key: str) -> None:
+        raise NotImplementedError
+
+    def list_blobs(self, prefix: str) -> Dict[str, int]:
+        """Return keys and sizes only after a complete listing; propagate failures."""
+        raise NotImplementedError
+
     @staticmethod
     def _sanitize_id_for_filename(resource_id: str) -> str:
         """Replace ':' with '.' for cross-platform filename safety.

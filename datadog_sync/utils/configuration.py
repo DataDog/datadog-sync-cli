@@ -122,6 +122,8 @@ class Configuration(object):
     max_concurrent_reads: int = 30
     transient_failure_threshold_pct: int = 5
     fatal_error: bool = False
+    stage_synthetics_binaries: bool = False
+    synthetics_binaries_max_bytes: int = 10 * 1024**3
     resource_per_file: bool = False
     prune_force: bool = False
     prune_dry_run: bool = False
@@ -1028,6 +1030,8 @@ def build_config(cmd: Command, **kwargs: Optional[Any]) -> Configuration:
 
     config.resources = resources
     config.resources_arg = resources_arg
+    config.stage_synthetics_binaries = kwargs.get("stage_synthetics_binaries", False)
+    config.synthetics_binaries_max_bytes = kwargs.get("synthetics_binaries_max_bytes", 10 * 1024**3)
     config.resource_per_file = resource_per_file
     if cmd == Command.PRUNE:
         config.prune_force = kwargs.get("force", False)

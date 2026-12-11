@@ -7,7 +7,9 @@ import json
 import logging
 import os
 import time
-from typing import Dict, Optional, Set, Tuple
+import tempfile
+from pathlib import Path
+from typing import Dict, Iterable, Optional, Set, Tuple
 
 from datadog_sync.constants import (
     Origin,
@@ -218,3 +220,49 @@ class LocalFile(BaseStorage):
                 log.warning(f"invalid json or missing destination file: {dst_path}")
 
         return src_data, dst_data
+
+    def blob_size(self, key: str) -> Optional[int]:
+        try:
+            return os.path.getsize(Path(self.source_resources_path) / key)
+        except FileNotFoundError:
+            return None
+
+    def put_blob(self, key: str, chunks: Iterable[bytes]) -> int:
+        path = Path(self.source_resources_path) / key
+        parent = path.parent
+        os.makedirs(parent, exist_ok=True)
+        size = 0
+        with tempfile.NamedTemporaryFile(dir=parent, suffix=".staging", delete=False) as output:
+            temporary = output.name
+            try:
+                for chunk in chunks:
+                    size += output.write(chunk)
+                output.close()
+                os.replace(temporary, path)
+            finally:
+                output.close()
+                if os.path.exists(temporary):
+                    os.unlink(temporary)
+        return size
+
+    def read_blob_range(self, key: str, start: int, end: int) -> bytes:
+        with open(Path(self.source_resources_path) / key, "rb") as source:
+            source.seek(start)
+            return source.read(max(0, end - start + 1))
+
+    def read_blob(self, key: str) -> bytes:
+        return (Path(self.source_resources_path) / key).read_bytes()
+
+    def delete_blob(self, key: str) -> None:
+        try:
+            os.unlink(Path(self.source_resources_path) / key)
+        except FileNotFoundError:
+            pass
+
+    def list_blobs(self, prefix: str) -> Dict[str, int]:
+        root = Path(self.source_resources_path)
+        return {
+            path.relative_to(root).as_posix(): path.stat().st_size
+            for path in (root / prefix).rglob("*.bin")
+            if path.is_file()
+        }

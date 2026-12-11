@@ -21,6 +21,10 @@ log = logging.getLogger(LOGGER_NAME)
 
 
 class State:
+    @property
+    def blob_storage(self) -> BaseStorage:
+        return self._storage
+
     def __init__(self, type_: StorageType = StorageType.LOCAL_FILE, **kwargs: object) -> None:
         init_start = time.perf_counter()
         self._resource_types = kwargs.get("resource_types", None)  # type-scoped loading

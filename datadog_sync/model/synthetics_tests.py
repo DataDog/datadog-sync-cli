@@ -14,8 +14,15 @@ from copy import deepcopy
 from typing import TYPE_CHECKING, Optional, List, Dict, Tuple, cast
 from yarl import URL
 
+from datadog_sync.constants import Command
 from datadog_sync.utils.base_resource import BaseResource, ResourceConfig, ResourceConnectionResult, TaggingConfig
-from datadog_sync.utils.resource_utils import find_attr
+from datadog_sync.utils.resource_utils import find_attr, SkipResource
+from datadog_sync.utils.synthetics_binaries import (
+    TEST_FILE_MAX_BYTES,
+    get_stager,
+    test_file_key,
+    sanitize_binary_errors,
+)
 from datadog_sync.model.synthetics_mobile_applications_versions import SyntheticsMobileApplicationsVersions
 
 if TYPE_CHECKING:
@@ -233,6 +240,29 @@ class SyntheticsTests(BaseResource):
                 if i["application_id"] == resource["options"]["mobileApplication"]["applicationId"]
             ]
             resource["mobileApplicationsVersions"] = list(set(versions))
+            if (
+                getattr(self.config, "stage_synthetics_binaries", False) is True
+                and self.config.command == Command.IMPORT.value
+            ):
+                mobile = resource["options"]["mobileApplication"]
+                if mobile.get("referenceType") == "latest":
+                    referenced = [
+                        v["id"]
+                        for v in mobile_versions
+                        if v["application_id"] == mobile["applicationId"] and v.get("is_latest")
+                    ]
+                    if len(referenced) != 1:
+                        get_stager(self.config).unresolved_references = True
+                        self.config.logger.warning(
+                            f"Cannot stage mobile binary for test {_id}: could not resolve current latest version"
+                        )
+                        referenced = []
+                else:
+                    referenced = [mobile["referenceId"]]
+                resource["mobileApplicationsVersions"] = referenced
+                versions_model = SyntheticsMobileApplicationsVersions(self.config)
+                for version_id in referenced:
+                    await versions_model.stage_version(version_id)
         elif resource.get("type") == "network":
             resp = await source_client.get(
                 self.network_test_path.format(_id),
@@ -241,6 +271,11 @@ class SyntheticsTests(BaseResource):
             resource = self._unwrap_network_response(resp)
 
         resource = cast(dict, resource)
+        if (
+            getattr(self.config, "stage_synthetics_binaries", False) is True
+            and self.config.command == Command.IMPORT.value
+        ):
+            await self._stage_files(resource)
         return f"{resource['public_id']}#{resource['monitor_id']}", resource
 
     async def pre_resource_action_hook(self, _id, resource: Dict) -> None:
@@ -320,12 +355,39 @@ class SyntheticsTests(BaseResource):
                 result.append((step_files, "browser-upload-file-step"))
         return result
 
+    async def _stage_files(self, resource: Dict) -> None:
+        stager = get_stager(self.config)
+        public_id = resource["public_id"]
+        for files, _prefix in self._get_file_lists_with_bucket_keys(resource):
+            for file in files:
+                bucket_key = file.get("bucketKey")
+                if not bucket_key:
+                    continue
+                key = test_file_key(public_id, bucket_key)
+                stager.queue(key, _FILE_DOWNLOAD_PATH.format(public_id), {"bucketKey": bucket_key})
+
     async def _download_file(self, source_public_id: str, bucket_key: str) -> bytes:
+        if getattr(self.config, "stage_synthetics_binaries", False) is True:
+            storage = self.config.state.blob_storage
+            key = test_file_key(source_public_id, bucket_key)
+            size = storage.blob_size(key)
+            if size is None:
+                raise SkipResource(source_public_id, self.resource_type, "file not staged")
+            if size > TEST_FILE_MAX_BYTES:
+                reason = f"test file exceeds {TEST_FILE_MAX_BYTES} byte limit"
+                self.config.logger.error(reason)
+                raise SkipResource(source_public_id, self.resource_type, reason)
+            return storage.read_blob_range(key, 0, TEST_FILE_MAX_BYTES - 1)
+        return await self._download_file_legacy(source_public_id, bucket_key)
+
+    @sanitize_binary_errors
+    async def _download_file_legacy(self, source_public_id: str, bucket_key: str) -> bytes:
         """Download a file from the source org via the presigned URL endpoint."""
         source_client = self.config.source_client
         resp = await source_client.post(
             _FILE_DOWNLOAD_PATH.format(source_public_id),
             {"bucketKey": bucket_key},
+            redact_errors=True,
         )
         if isinstance(resp, dict):
             presigned_url = resp["url"]
@@ -343,8 +405,8 @@ class SyntheticsTests(BaseResource):
         """Download files from source and inject content inline.
 
         The create/update API stores the file in R2 and generates a new
-        bucketKey for the destination.  Files whose download fails are
-        removed from the list so the API never receives an invalid entry.
+        bucketKey for the destination. Staged-file failures skip the test;
+        legacy download failures remove the file from the payload.
         """
         for files_list, _prefix in self._get_file_lists_with_bucket_keys(resource):
             to_remove = []
@@ -358,10 +420,16 @@ class SyntheticsTests(BaseResource):
                     file_dict.pop("bucketKey")
                     file_dict["content"] = content
                     file_dict["size"] = len(content)
+                except SkipResource:
+                    raise
                 except Exception as e:
+                    if getattr(self.config, "stage_synthetics_binaries", False) is True:
+                        raise SkipResource(
+                            source_public_id, self.resource_type, f"staged file unavailable: {type(e).__name__}"
+                        ) from None
                     self.config.logger.error(
                         f"Failed to download file {bucket_key} from source test {source_public_id}; "
-                        f"removing file from payload. Error: {e}"
+                        f"removing file from payload. Error: {type(e).__name__}"
                     )
                     to_remove.append(file_dict)
             for f in to_remove:

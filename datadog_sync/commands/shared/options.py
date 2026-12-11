@@ -87,6 +87,20 @@ def click_config_file_provider(ctx: Context, opts, value: None) -> None:
 
 _common_options = [
     option(
+        "--stage-synthetics-binaries",
+        is_flag=True,
+        default=False,
+        show_default=True,
+        help="Stage referenced Synthetics binaries at import; read only staged files at sync.",
+    ),
+    option(
+        "--synthetics-binaries-max-bytes",
+        type=IntRange(min=0),
+        default=10 * 1024**3,
+        show_default=True,
+        help="Maximum total staged Synthetics binary bytes per organization.",
+    ),
+    option(
         "--show-progress-bar",
         envvar=constants.DD_SHOW_PROGRESS_BAR,
         required=False,

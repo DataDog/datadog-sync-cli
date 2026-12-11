@@ -12,10 +12,12 @@ import hashlib
 import ssl
 from typing import Optional, List, Dict, Tuple, cast
 
+from datadog_sync.constants import Command, Origin
 from datadog_sync.utils.base_resource import BaseResource, ResourceConfig
 from datadog_sync.model.synthetics_mobile_applications import _read_shared_mobile_resource
 from datadog_sync.utils.custom_client import CustomClient
 from datadog_sync.utils.resource_utils import SkipResource
+from datadog_sync.utils.synthetics_binaries import get_stager, mobile_version_key, sanitize_binary_errors
 
 
 SHARED_MOBILE_APPLICATION_VERSIONS = {
@@ -62,6 +64,12 @@ class SyntheticsMobileApplicationsVersions(BaseResource):
             resource = await source_client.get(self.resource_config.base_path + f"/{_id}")
 
         resource = cast(dict, resource)
+        if (
+            getattr(self.config, "stage_synthetics_binaries", False) is True
+            and self.config.command == Command.IMPORT.value
+            and "synthetics_tests" not in self.config.resources_arg
+        ):
+            await self._stage_from_stored_tests(resource)
         return resource["id"], resource
 
     async def pre_resource_action_hook(self, _id, resource: Dict) -> None:
@@ -82,26 +90,25 @@ class SyntheticsMobileApplicationsVersions(BaseResource):
     async def pre_apply_hook(self) -> None:
         pass
 
+    @sanitize_binary_errors
     async def _create_mobile_version(self, _id: str, resource: Dict) -> Tuple[str, str]:
         """
         Before creating the version we need to upload the mobile applicaiton
         """
         self.config.logger.debug(f"create mobile app for resource: {_id}")
 
-        # get the presigned url from source
-        source_client = self.config.source_client
-        presigned_download_url = await source_client.post(self.resource_config.base_path + f"/{_id}/download", {})
-        presigned_download_url = presigned_download_url.replace("'", "")
-        self.config.logger.debug(f"downloading from: {presigned_download_url}")
-
-        # download the blob the blob
         ssl_context = ssl.create_default_context(cafile=certifi.where())
-        async with aiohttp.ClientSession(
-            connector=aiohttp.TCPConnector(ssl=ssl_context), trust_env=source_client.trust_env
-        ) as download_session:
-            async with download_session.get(presigned_download_url) as response:
-                blob = await response.read()
-        app_size = len(blob)
+        staged = getattr(self.config, "stage_synthetics_binaries", False) is True
+        if staged:
+            storage = self.config.state.blob_storage
+            blob_key = mobile_version_key(_id)
+            app_size = storage.blob_size(blob_key)
+            if app_size is None:
+                raise SkipResource(_id, self.resource_type, "file not staged")
+        else:
+            # Source downloads remain reachable only with staging disabled for legacy compatibility.
+            blob = await self._download_mobile_version_legacy(_id)
+            app_size = len(blob)
         self.config.logger.debug(f"app_size: {app_size}")
 
         # chunk size, 5 MB is the minimum or googleapis throws errors, 10 MB recommended by synthetics team
@@ -117,9 +124,8 @@ class SyntheticsMobileApplicationsVersions(BaseResource):
         for part_number in list(range(0, num_of_parts)):
             start = part_number * chunk_size
             end = (part_number + 1) * chunk_size
-            if end > len(blob):
-                end = len(blob)
-            chunk = blob[start:end]
+            end = min(end, app_size)
+            chunk = storage.read_blob_range(blob_key, start, end - 1) if staged else blob[start:end]
             md5_digest = base64.b64encode((hashlib.md5(chunk).digest())).decode("utf-8")
             part = {
                 "md5": md5_digest,
@@ -131,9 +137,10 @@ class SyntheticsMobileApplicationsVersions(BaseResource):
         # get multipart presigned urls
         destination_application_id = resource["application_id"]
         resp = await self.config.destination_client.post(
-            self.applications_path + f"/{destination_application_id}/multipart-presigned-urls", parts
+            self.applications_path + f"/{destination_application_id}/multipart-presigned-urls",
+            parts,
+            redact_errors=True,
         )
-        self.config.logger.debug(f"resp: {resp}")
 
         file_name = resp["file_name"]
         upload_id = resp["multipart_presigned_urls_params"]["upload_id"]
@@ -143,7 +150,8 @@ class SyntheticsMobileApplicationsVersions(BaseResource):
 
         # post to multipart presigned urls
         session = aiohttp.ClientSession(
-            connector=aiohttp.TCPConnector(ssl=ssl_context), trust_env=source_client.trust_env
+            connector=aiohttp.TCPConnector(ssl=ssl_context),
+            trust_env=(self.config.destination_client.trust_env if staged else self._legacy_trust_env()),
         )
         try:
             complete_parts = []
@@ -155,25 +163,23 @@ class SyntheticsMobileApplicationsVersions(BaseResource):
                 url = urls[str(part_number)]
                 start = (part_number - 1) * chunk_size
                 end = part_number * chunk_size
-                chunk = blob[start:end]
+                chunk = storage.read_blob_range(blob_key, start, min(end, app_size) - 1) if staged else blob[start:end]
                 async with session.put(
                     url=url, data=chunk, headers=headers, skip_auto_headers=["Content-Type"]
                 ) as response:
-                    resp_body = await response.read()
+                    await response.read()
                     if response.status >= 400:
                         self.config.logger.error(
-                            f"S3 upload failed for part {part_number}: "
-                            + f"{response.status} - {resp_body.decode('utf-8', errors='replace')}"
+                            f"S3 upload failed for part {part_number}: " + f"HTTP {response.status}"
                         )
                     if "Etag" in response.headers:
                         complete_parts.append(
                             {"PartNumber": int(part_number), "ETag": response.headers["Etag"].replace('"', "")}
                         )
                     else:
-                        raise SkipResource(_id, self.resource_type, f"Could not upload mobile application: {response}")
-        except Exception as err:
-            self.config.logger.error(f"Error duing mobile app upload: {err}")
-            raise err
+                        raise SkipResource(
+                            _id, self.resource_type, f"Could not upload mobile application: HTTP {response.status}"
+                        )
         finally:
             await session.close()
         self.config.logger.debug("all parts uploaded")
@@ -185,10 +191,65 @@ class SyntheticsMobileApplicationsVersions(BaseResource):
             "parts": complete_parts,
         }
         _ = await self.config.destination_client.post(
-            self.applications_path + f"/{destination_application_id}/multipart-upload-complete", body
+            self.applications_path + f"/{destination_application_id}/multipart-upload-complete",
+            body,
+            redact_errors=True,
         )
         self.config.logger.debug("mobile app upload completed")
         return file_name, destination_application_id
+
+    def _legacy_trust_env(self):
+        return self.config.source_client.trust_env
+
+    @sanitize_binary_errors
+    async def _download_mobile_version_legacy(self, _id):
+        # get the presigned url from source
+        source_client = self.config.source_client
+        presigned_download_url = await source_client.post(
+            self.resource_config.base_path + f"/{_id}/download", {}, redact_errors=True
+        )
+        presigned_download_url = presigned_download_url.replace("'", "")
+
+        # download the blob the blob
+        ssl_context = ssl.create_default_context(cafile=certifi.where())
+        async with aiohttp.ClientSession(
+            connector=aiohttp.TCPConnector(ssl=ssl_context), trust_env=source_client.trust_env
+        ) as download_session:
+            async with download_session.get(presigned_download_url) as response:
+                blob = await response.read()
+        return blob
+
+    async def _stage_from_stored_tests(self, resource: Dict) -> None:
+        tests = getattr(self.config, "_synthetics_binary_source_tests", None)
+        if tests is None:
+            try:
+                data = self.config.state.blob_storage.get(Origin.SOURCE, resource_types=["synthetics_tests"])
+                tests = data.source.get("synthetics_tests", {})
+            except Exception as error:
+                self.config.logger.warning(
+                    f"Cannot stage mobile binaries: source tests unavailable: {type(error).__name__}"
+                )
+                return
+            self.config._synthetics_binary_source_tests = tests
+        if not tests:
+            self.config.logger.warning("Cannot stage mobile binaries: source tests unavailable; skipping staging")
+            return
+        for test in tests.values():
+            mobile = test.get("options", {}).get("mobileApplication", {})
+            if mobile.get("referenceType") == "latest":
+                referenced = resource.get("is_latest") and mobile.get("applicationId") == resource["application_id"]
+            else:
+                referenced = mobile.get("referenceId") == resource["id"]
+            if referenced:
+                await self.stage_version(resource["id"])
+                return
+
+    async def stage_version(self, version_id: str) -> None:
+        if version_id in SHARED_MOBILE_APPLICATION_VERSIONS:
+            return
+        get_stager(self.config).queue(
+            mobile_version_key(version_id), self.resource_config.base_path + f"/{version_id}/download", {}
+        )
 
     async def create_resource(self, _id: str, resource: Dict) -> Tuple[str, Dict]:
         if _id in SHARED_MOBILE_APPLICATION_VERSIONS:
