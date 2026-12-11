@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import hashlib
+from pathlib import PureWindowsPath
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -39,6 +40,19 @@ def test_blob_api_is_implemented_for_every_backend(backend):
     for name in ["put_blob", "blob_size", "read_blob_range", "read_blob", "delete_blob", "list_blobs"]:
         assert callable(getattr(backend, name, None)), (backend, name)
         assert name in backend.__dict__, (backend, name)
+
+
+def test_local_blob_listing_returns_posix_keys():
+    key = staging_module().test_file_key("test", "bucket-key")
+    windows_path = PureWindowsPath(key)
+    path = MagicMock()
+    path.__str__.return_value = str(windows_path)
+    path.as_posix.return_value = windows_path.as_posix()
+    path.is_file.return_value = True
+    path.stat.return_value.st_size = 6
+    with patch("datadog_sync.utils.storage.local_file.Path") as root:
+        root.return_value.rglob.return_value = [path]
+        assert LocalFile().list_blobs("resources/blobs/") == {key: 6}
 
 
 def test_local_blob_roundtrip_and_atomic_failure(tmp_path, monkeypatch):

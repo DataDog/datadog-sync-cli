@@ -258,4 +258,4 @@ class LocalFile(BaseStorage):
             pass
 
     def list_blobs(self, prefix: str) -> Dict[str, int]:
-        return {str(path): path.stat().st_size for path in Path(prefix).rglob("*.bin") if path.is_file()}
+        return {path.as_posix(): path.stat().st_size for path in Path(prefix).rglob("*.bin") if path.is_file()}
