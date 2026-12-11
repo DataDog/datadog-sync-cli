@@ -1,5 +1,15 @@
 # Changelog
 
+## 7.0.9 / 2026-12-11
+
+### Fixed
+* minimize-reads: scope bulk loads and skip unchanged cache writes by @nathantournant in https://github.com/DataDog/datadog-sync-cli/pull/773
+### Added
+* Stage synthetics binaries in the state bucket at import by @nathantournant in https://github.com/DataDog/datadog-sync-cli/pull/774
+
+
+**Full Changelog**: https://github.com/DataDog/datadog-sync-cli/compare/7.0.8...7.0.9
+
 ## 7.0.8 / 2026-12-10
 
 ### Fixed
