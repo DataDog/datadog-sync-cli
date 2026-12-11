@@ -247,6 +247,7 @@ class SyntheticsTests(BaseResource):
                         if v["application_id"] == mobile["applicationId"] and v.get("is_latest")
                     ]
                     if len(referenced) != 1:
+                        get_stager(self.config).unresolved_references = True
                         self.config.logger.warning(
                             f"Cannot stage mobile binary for test {_id}: could not resolve current latest version"
                         )

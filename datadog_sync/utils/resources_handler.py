@@ -774,7 +774,10 @@ class ResourcesHandler:
                 self.config.logger.info("no missing dependencies found")
 
         self.config.state.dump_state(Origin.SOURCE)
-        if getattr(self.config, "stage_synthetics_binaries", False) is True:
+        if (
+            getattr(self.config, "stage_synthetics_binaries", False) is True
+            and self.config.command == Command.IMPORT.value
+        ):
             from datadog_sync.utils.synthetics_binaries import get_stager
 
             authoritative_types = self._authoritative_import_types

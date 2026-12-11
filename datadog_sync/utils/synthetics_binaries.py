@@ -42,9 +42,11 @@ class SyntheticsBinaries:
         self.config = config
         self.storage = config.state.blob_storage
         self.referenced = set()
+        self.unresolved_references = False
         # Serialize each org's cap check and publication, including unknown-length downloads.
         self._lock = None
         self._blobs = None
+        self._listing_failed = False
         self._total = 0
         self._pending = {}
         self._authoritative = False
@@ -65,11 +67,19 @@ class SyntheticsBinaries:
         return self._blobs
 
     async def flush_import(self, authoritative_types) -> None:
-        if self.config.command != Command.IMPORT.value:
+        if self.config.command != Command.IMPORT.value or self._listing_failed:
             return
         # Partial imports cannot identify stale blobs, so they count every stored byte against the cap.
         self._authoritative = {MOBILE_TYPE, TESTS_TYPE}.issubset(authoritative_types)
-        self._list_blobs()
+        try:
+            self._list_blobs()
+        except Exception as error:
+            self._listing_failed = True
+            self.config.logger.error(
+                "Skipping Synthetics binary staging and pruning: blob listing failed "
+                f"error={type(error).__name__}"
+            )
+            return
         for key in sorted(self._pending):
             try:
                 if self.existing(key):
@@ -96,7 +106,7 @@ class SyntheticsBinaries:
         return False
 
     async def stage(self, key: str, url: str) -> None:
-        if self.config.command != Command.IMPORT.value:
+        if self.config.command != Command.IMPORT.value or self._listing_failed:
             return
         self.referenced.add(key)
         if self._lock is None:
@@ -192,6 +202,11 @@ class SyntheticsBinaries:
             raise
 
     def prune_import(self, authoritative_types) -> None:
+        if self.config.command != Command.IMPORT.value or self._listing_failed:
+            return
+        if self.unresolved_references:
+            self.config.logger.info("Skipping Synthetics blob prune: unresolved references")
+            return
         required = {MOBILE_TYPE, TESTS_TYPE}
         if not required.issubset(authoritative_types):
             self.config.logger.info(
@@ -201,7 +216,7 @@ class SyntheticsBinaries:
         self.prune(authoritative=True)
 
     def prune(self, authoritative: bool) -> None:
-        if not authoritative:
+        if self.config.command != Command.IMPORT.value or self._listing_failed or not authoritative:
             return
         # Materialize the entire listing before any deletion; a failed page must not prune.
         blobs = self._list_blobs()

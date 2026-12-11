@@ -664,8 +664,12 @@ def test_stager_lists_once_and_counts_successful_writes(tmp_path, monkeypatch):
     assert storage.blob_size(module.mobile_version_key("c")) is None
 
 
-def test_unresolvable_latest_warns_without_failing_import():
-    cfg = config(MagicMock())
+def test_unresolvable_latest_warns_without_failing_import(tmp_path):
+    module = staging_module()
+    storage = LocalFile(source_resources_path=str(tmp_path))
+    key = module.mobile_version_key("previous-latest")
+    storage.put_blob(key, [b"existing"])
+    cfg = config(storage)
     model = SyntheticsTests(cfg)
     model.versions = []
     payload = {
@@ -680,6 +684,12 @@ def test_unresolvable_latest_warns_without_failing_import():
     assert result[0] == "test#1"
     stage.assert_not_called()
     cfg.logger.warning.assert_called_once()
+    stager = module.get_stager(cfg)
+    with patch.object(storage, "delete_blob", wraps=storage.delete_blob) as delete:
+        stager.prune_import({module.TESTS_TYPE, module.MOBILE_TYPE})
+    delete.assert_not_called()
+    assert storage.read_blob(key) == b"existing"
+    assert "Skipping Synthetics blob prune: unresolved references" in str(cfg.logger.info.call_args_list)
 
 
 def test_local_blob_custom_source_path_and_cleanup(tmp_path, monkeypatch):
@@ -838,3 +848,104 @@ def test_import_flushes_after_forced_dependencies_before_prune(tmp_path, monkeyp
     cfg.source_client.post.assert_awaited_once_with(
         "/api/unstable/synthetics/mobile/applications/versions/new/download", {}
     )
+
+
+@pytest.mark.parametrize("command", [command.value for command in Command if command != Command.IMPORT])
+@pytest.mark.parametrize("method", ["prune_import", "prune"])
+def test_non_import_commands_never_prune_blobs(tmp_path, command, method):
+    module = staging_module()
+    storage = LocalFile(source_resources_path=str(tmp_path))
+    key = module.mobile_version_key("existing")
+    storage.put_blob(key, [b"existing"])
+    cfg = config(storage)
+    cfg.command = command
+    stager = module.SyntheticsBinaries(cfg)
+    with patch.object(storage, "delete_blob", wraps=storage.delete_blob) as delete:
+        if method == "prune_import":
+            stager.prune_import({module.TESTS_TYPE, module.MOBILE_TYPE})
+        else:
+            stager.prune(authoritative=True)
+    delete.assert_not_called()
+    assert storage.read_blob(key) == b"existing"
+
+
+@pytest.mark.parametrize("command", [Command.MIGRATE.value, Command.RESET.value])
+def test_migrate_and_reset_backup_leave_staged_files_untouched(tmp_path, command):
+    from datadog_sync.utils.resources_handler import ResourcesHandler
+
+    module = staging_module()
+    storage = LocalFile(source_resources_path=str(tmp_path))
+    keys = [module.mobile_version_key("existing"), module.test_file_key("test", "key")]
+    for key in keys:
+        storage.put_blob(key, [b"existing"])
+    cfg = config(storage)
+    cfg.command = command
+    cfg.backup_before_reset = True
+    cfg.force_missing_dependencies = False
+    cfg.state.dump_state = MagicMock()
+    cfg.state._data = SimpleNamespace(source={resource_type: {} for resource_type in cfg.resources_arg})
+    handler = object.__new__(ResourcesHandler)
+    handler.config = cfg
+    handler.worker = MagicMock()
+    handler.worker.counter.failure = 0
+
+    async def imported():
+        handler._authoritative_import_types = {module.TESTS_TYPE, module.MOBILE_TYPE}
+        cfg._synthetics_binaries = None
+
+    handler.import_resources_without_saving = imported
+    with patch.object(storage, "delete_blob", wraps=storage.delete_blob) as delete:
+        with patch.object(module.SyntheticsBinaries, "flush_import", new_callable=AsyncMock) as flush:
+            with patch.object(module.SyntheticsBinaries, "prune_import", autospec=True) as prune:
+                if command == Command.RESET.value:
+                    asyncio.run(handler.reset())
+                else:
+                    asyncio.run(handler.import_resources())
+            prune.assert_not_called()
+        flush.assert_not_called()
+    delete.assert_not_called()
+    for key in keys:
+        assert storage.read_blob(key) == b"existing"
+
+
+def test_import_listing_failure_skips_staging_and_pruning(tmp_path):
+    from datadog_sync.utils.resources_handler import ResourcesHandler
+
+    module = staging_module()
+    storage = LocalFile(source_resources_path=str(tmp_path))
+    key = module.mobile_version_key("existing")
+    storage.put_blob(key, [b"existing"])
+    cfg = config(storage)
+    cfg.force_missing_dependencies = False
+    cfg.state.dump_state = MagicMock()
+    handler = object.__new__(ResourcesHandler)
+    handler.config = cfg
+    handler.worker = MagicMock()
+    handler.worker.counter.failure = 0
+
+    async def imported():
+        handler._authoritative_import_types = {module.TESTS_TYPE, module.MOBILE_TYPE}
+        await SyntheticsMobileApplicationsVersions(cfg).stage_version("new")
+
+    handler.import_resources_without_saving = imported
+    secret_url = "https://storage/list?signature=secret"
+    with patch.object(storage, "list_blobs", side_effect=ValueError(secret_url)) as listing:
+        with patch.object(storage, "delete_blob", wraps=storage.delete_blob) as delete:
+            with patch.object(module.aiohttp, "ClientSession") as session:
+                asyncio.run(handler.import_resources())
+                stager = module.get_stager(cfg)
+                asyncio.run(stager.flush_import({module.TESTS_TYPE, module.MOBILE_TYPE}))
+                asyncio.run(stager.stage(module.mobile_version_key("another"), "https://download"))
+                stager.prune_import({module.TESTS_TYPE, module.MOBILE_TYPE})
+                stager.prune(authoritative=True)
+            session.assert_not_called()
+        delete.assert_not_called()
+        listing.assert_called_once()
+    cfg.state.dump_state.assert_called_once()
+    cfg.source_client.post.assert_not_called()
+    cfg.logger.error.assert_called_once()
+    assert "listing failed" in str(cfg.logger.error.call_args)
+    assert "ValueError" in str(cfg.logger.error.call_args)
+    assert "https://" not in str(cfg.logger.mock_calls)
+    assert "secret" not in str(cfg.logger.mock_calls)
+    assert storage.read_blob(key) == b"existing"
