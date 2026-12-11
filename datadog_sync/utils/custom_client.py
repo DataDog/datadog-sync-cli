@@ -68,6 +68,7 @@ def _overload_sleep_duration(retry_count: int, retry_after_hdr: Optional[str]) -
 
 def request_with_retry(func: Awaitable) -> Awaitable:
     async def wrapper(*args, **kwargs):
+        redact_errors = kwargs.pop("redact_errors", False)
         retry = True
         default_backoff = 5
         retry_count = 0
@@ -85,15 +86,16 @@ def request_with_retry(func: Awaitable) -> Awaitable:
                     except aiohttp.ContentTypeError:
                         return await resp.text()
                 except aiohttp.ClientResponseError as e:
+                    log_error = f"HTTP {e.status}" if redact_errors else e
                     if e.status == 429 and "x-ratelimit-reset" in e.headers:
                         try:
                             sleep_duration = int(e.headers["x-ratelimit-reset"])
                         except ValueError:
                             sleep_duration = retry_count * default_backoff
                         if (sleep_duration + time.time()) > timeout:
-                            log.warning(f"{e}. retry timeout has or will exceed timeout duration")
+                            log.warning(f"{log_error}. retry timeout has or will exceed timeout duration")
                             raise CustomClientHTTPError(e, message=err_text)
-                        log.warning(f"{e}. retrying request after {sleep_duration}s")
+                        log.warning(f"{log_error}. retrying request after {sleep_duration}s")
                         await asyncio.sleep(sleep_duration)
                         retry_count += 1
                         log.debug(f"retry count: {retry_count}")
@@ -124,10 +126,11 @@ def request_with_retry(func: Awaitable) -> Awaitable:
                         sleep_duration = _overload_sleep_duration(retry_count, e.headers.get("Retry-After"))
                         if (sleep_duration + time.time()) > timeout:
                             log.warning(
-                                f"{e}. overload backoff ({sleep_duration}s) exceeds retry timeout budget; giving up"
+                                f"{log_error}. overload backoff ({sleep_duration}s) "
+                                "exceeds retry timeout budget; giving up"
                             )
                             raise CustomClientHTTPError(e, message=err_text)
-                        log.warning(f"{e}. upstream overloaded; backing off {sleep_duration}s before retry")
+                        log.warning(f"{log_error}. upstream overloaded; backing off {sleep_duration}s before retry")
                         await asyncio.sleep(sleep_duration)
                         retry_count += 1
                         log.debug(f"retry count: {retry_count}")
@@ -140,7 +143,7 @@ def request_with_retry(func: Awaitable) -> Awaitable:
                         if retry_count + 1 >= max_retries:
                             log.warning("retry count has or will exceed retry maximum")
                             raise CustomClientHTTPError(e, message=err_text)
-                        log.warning(f"{e}. retrying request after {sleep_duration}s")
+                        log.warning(f"{log_error}. retrying request after {sleep_duration}s")
                         await asyncio.sleep(retry_count * default_backoff)
                         retry_count += 1
                         log.debug(f"retry count: {retry_count}")

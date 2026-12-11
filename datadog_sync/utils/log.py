@@ -90,15 +90,17 @@ class Log:
         self.logger.exception(msg, *arg)
         self._exception_logged()
 
-    def error(self, msg, *arg, _id: str = "", resource_type: str = ""):
+    def error(self, msg, *arg, _id: str = "", resource_type: str = "", fatal: bool = True):
         if self._emit_json:
             self._emit_log_json("error", msg, args=arg, resource_type=resource_type, _id=_id)
-            self._exception_logged()
+            if fatal:
+                self._exception_logged()
             return
         if resource_type or _id:
             msg = f"[{resource_type} - {_id}] - {msg}"
         self.logger.error(msg, *arg)
-        self._exception_logged()
+        if fatal:
+            self._exception_logged()
 
     def info(self, msg: str, *arg, _id: str = "", resource_type: str = "") -> None:
         if self._emit_json:

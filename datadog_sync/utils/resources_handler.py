@@ -774,8 +774,22 @@ class ResourcesHandler:
                 self.config.logger.info("no missing dependencies found")
 
         self.config.state.dump_state(Origin.SOURCE)
+        if (
+            getattr(self.config, "stage_synthetics_binaries", False) is True
+            and self.config.command == Command.IMPORT.value
+        ):
+            from datadog_sync.utils.synthetics_binaries import get_stager
+
+            authoritative_types = self._authoritative_import_types
+            if self.worker.counter.failure:
+                authoritative_types = set()
+            await get_stager(self.config).flush_import(authoritative_types)
+            get_stager(self.config).prune_import(authoritative_types)
 
     async def import_resources_without_saving(self) -> None:
+        self._authoritative_import_types = set()
+        if getattr(self.config, "stage_synthetics_binaries", False) is True:
+            self.config._synthetics_binaries = None
         self.config.state.clear_source_authoritative(self.config.resources_arg)
         self._import_attempts_by_type = defaultdict(int)
         self._import_transient_failures_by_type = defaultdict(int)
@@ -831,6 +845,7 @@ class ResourcesHandler:
             authoritative_types = [rt for rt in self.config.resources_arg if rt not in id_scoped_types]
             if authoritative_types:
                 self.config.state.mark_source_authoritative(authoritative_types)
+            self._authoritative_import_types = set(authoritative_types)
             if id_scoped_types & set(self.config.resources_arg):
                 self.config.logger.debug(
                     "source state not marked authoritative for id-file-scoped types: %s",

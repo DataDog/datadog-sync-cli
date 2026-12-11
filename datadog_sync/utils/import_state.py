@@ -49,6 +49,10 @@ class ImportState:
     `dump_state(Origin.SOURCE)` flushes in-memory writes to storage.
     """
 
+    @property
+    def blob_storage(self) -> BaseStorage:
+        return self._storage
+
     def __init__(self, type_: StorageType = StorageType.LOCAL_FILE, **kwargs: object) -> None:
         init_start = time.perf_counter()
         resource_per_file = kwargs.get(RESOURCE_PER_FILE, False)
