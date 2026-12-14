@@ -49,6 +49,24 @@ def _variables_have_group_by(variables) -> bool:
     return False
 
 
+_RUM_APPLICATION_CLAUSE_RE = re.compile(r'@application\.id:(?:"[^"\\]*(?:\\.[^"\\]*)*"|\([^)]*\)|[^\s"()]+)')
+_RUM_APPLICATION_UUID_RE = re.compile(r"(?<![\w*?-])[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}(?![\w*?-])")
+
+
+def _rum_application_queries(resource: Dict) -> List[Dict]:
+    if resource.get("type") not in ("rum alert", "error-tracking alert"):
+        return []
+    # Traverse variable queries from the enclosing monitor so their type gate needs no shared state.
+    queries = [resource]
+
+    def collect_query(key, r_obj, resource_to_connect):
+        queries.append(r_obj)
+        return []
+
+    find_attr("options.variables.search.query", "rum_applications", resource, collect_query)
+    return queries
+
+
 if TYPE_CHECKING:
     from datadog_sync.utils.custom_client import CustomClient
 
@@ -59,6 +77,7 @@ class Monitors(BaseResource):
         resource_connections={
             "monitors": ["query"],
             "roles": ["restricted_roles", "restriction_policy.bindings.principals"],
+            "rum_applications": ["query", "options.variables.search.query"],
             "service_level_objectives": ["query"],
             "synthetics_tests": [],  # implicit dep: composite monitors scan all synthetics_tests entries
             "users": ["restriction_policy.bindings.principals"],
@@ -309,7 +328,22 @@ class Monitors(BaseResource):
     def connect_id(self, key: str, r_obj: Dict, resource_to_connect: str) -> Optional[List[str]]:
         monitors = self.config.state.destination[resource_to_connect]
 
-        if r_obj.get("type") == "composite" and key == "query" and resource_to_connect != "service_level_objectives":
+        if resource_to_connect == "rum_applications":
+            failed_connections = []
+
+            def replace_uuid(match):
+                _id = match.group(0)
+                if _id in monitors:
+                    return monitors[_id]["id"]
+                failed_connections.append(_id)
+                return _id
+
+            for query_obj in _rum_application_queries(r_obj):
+                query_obj["query"] = _RUM_APPLICATION_CLAUSE_RE.sub(
+                    lambda clause: _RUM_APPLICATION_UUID_RE.sub(replace_uuid, clause.group(0)), query_obj["query"]
+                )
+            return failed_connections
+        elif r_obj.get("type") == "composite" and key == "query" and resource_to_connect != "service_level_objectives":
             failed_connections = []
             ids = re.findall("[0-9]+", r_obj[key])
             for _id in ids:
@@ -380,7 +414,14 @@ class Monitors(BaseResource):
         # Intentionally UNAFFECTED by --drop-unresolvable-principals: must keep returning
         # every referenced id (including ones connect_resources will later drop) so
         # --minimize-reads lazy-loading can look them up in source to make the drop decision.
-        if key == "query" and r_obj.get("type") == "composite" and resource_to_connect != "service_level_objectives":
+        if resource_to_connect == "rum_applications":
+            return [
+                _id
+                for query_obj in _rum_application_queries(r_obj)
+                for clause in _RUM_APPLICATION_CLAUSE_RE.finditer(query_obj["query"])
+                for _id in _RUM_APPLICATION_UUID_RE.findall(clause.group(0))
+            ]
+        elif key == "query" and r_obj.get("type") == "composite" and resource_to_connect != "service_level_objectives":
             return re.findall("[0-9]+", r_obj[key])
         elif key == "query" and resource_to_connect == "service_level_objectives" and r_obj.get("type") == "slo alert":
             if res := re.search(r'(?:error_budget|burn_rate)\("(.*?)"\)\.', r_obj[key]):

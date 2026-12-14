@@ -421,7 +421,7 @@ See [Supported resources](#supported-resources) section below for potential reso
 | metric_percentiles                     | -                                                                |
 | metric_tag_configurations              | -                                                                |
 | metrics_metadata                       | -                                                                |
-| monitors                               | roles, service_level_objectives                                  |
+| monitors                               | roles, rum_applications, service_level_objectives                |
 | notebooks                              | -                                                                |
 | powerpacks                             | monitors, service_level_objectives                               |
 | restriction_policies                   | dashboards, service_level_objectives, notebooks, users, roles    |
