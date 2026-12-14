@@ -14,6 +14,7 @@ from datadog_sync.constants import LOGGER_NAME, Metrics
 from datadog_sync.utils.base_resource import BaseResource, ResourceConfig
 from datadog_sync.utils.resource_utils import (
     DEFAULT_TAGS,
+    DestinationListUnavailable,
     FAILURE_CLASS_INTEGRATION_PIPELINE_BOOTSTRAP_REQUIRED,
     SkipResource,
     check_diff,
@@ -67,6 +68,7 @@ class LogsPipelines(BaseResource):
     )
     # Additional LogsPipelines specific attributes
     destination_integration_pipelines: Dict[str, Dict] = dict()
+    destination_list_error: Optional[DestinationListUnavailable] = None
     logs_intake_subdomain = "http-intake.logs"
     logs_intake_path = "/api/v2/logs"
     logs_intg_pipeline_source_re = r"source:((?P<source>\S+)$|\((?P<source_or>\S+) OR.*\))"
@@ -89,13 +91,24 @@ class LogsPipelines(BaseResource):
 
         return resource["id"], resource
 
+    def _check_destination_list(self, _id: str, resource: Dict) -> None:
+        destination = self.config.state.destination.get(self.resource_type, {}).get(_id, {})
+        if self.destination_list_error and (resource.get("is_read_only") or destination.get("is_read_only")):
+            raise self.destination_list_error
+
     async def pre_resource_action_hook(self, _id, resource: Dict) -> None:
-        pass
+        # Check before the handler's no-diff skip, including mapped destination state.
+        self._check_destination_list(_id, resource)
 
     async def pre_apply_hook(self) -> None:
-        self.destination_integration_pipelines = await self.get_destination_integration_pipelines()
+        try:
+            self.destination_integration_pipelines = await self.get_destination_integration_pipelines()
+        except DestinationListUnavailable:
+            # Per-resource guards fail integrations without blocking writable custom pipelines.
+            pass
 
     async def create_resource(self, _id: str, resource: Dict) -> Tuple[str, Dict]:
+        self._check_destination_list(_id, resource)
         destination_client = self.config.destination_client
 
         if not resource["is_read_only"]:
@@ -128,9 +141,7 @@ class LogsPipelines(BaseResource):
             # Submit a log to the logs intake API to trigger the creation of the integration pipeline
             override_url = self.config.destination_logs_intake_url
             try:
-                if override_url:
-                    await destination_client.post_unauthenticated(override_url, payload)
-                else:
+                if not override_url:
                     subdomain = f"{self.logs_intake_subdomain}.{destination_client.url_object.subdomain}"
                     if destination_client.url_object.subdomain == "api":
                         subdomain = self.logs_intake_subdomain
@@ -187,6 +198,7 @@ class LogsPipelines(BaseResource):
         return _id, self.config.state.destination[self.resource_type][_id]
 
     async def update_resource(self, _id: str, resource: Dict) -> Tuple[str, Dict]:
+        self._check_destination_list(_id, resource)
         current_destination_resource = self.config.state.destination[self.resource_type][_id]
         if current_destination_resource.get("__datadog_sync_invalid"):
             # We do not update invalid integration pipelines.
@@ -279,15 +291,21 @@ class LogsPipelines(BaseResource):
         destination_integration_pipelines_obj = {}
         destination_client = self.config.destination_client
 
-        resp = await self.get_resources(destination_client)
-        for pipeline in resp:
-            if pipeline["is_read_only"]:
-                # Normalize name for the integration pipeline
-                pipeline["name"] = pipeline["name"].lower()
-                pipeline["processors"] = []
+        try:
+            resp = await destination_client.get(self.resource_config.base_path, redact_errors=True)
+            for pipeline in resp:
+                if pipeline["is_read_only"]:
+                    # Normalize name for the integration pipeline
+                    pipeline["name"] = pipeline["name"].lower()
+                    pipeline["processors"] = []
 
-                destination_integration_pipelines_obj[pipeline["name"]] = pipeline
+                    destination_integration_pipelines_obj[pipeline["name"]] = pipeline
+        except Exception as error:
+            self.destination_integration_pipelines = {}
+            self.destination_list_error = DestinationListUnavailable(error)
+            raise self.destination_list_error from None
 
+        self.destination_list_error = None
         return destination_integration_pipelines_obj
 
     @staticmethod

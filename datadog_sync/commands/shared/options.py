@@ -74,7 +74,7 @@ _destination_auth_options = [
         "--destination-logs-intake-url",
         envvar=constants.DD_DESTINATION_LOGS_INTAKE_URL,
         default=None,
-        help="Override the destination logs intake URL for integration pipeline creation.",
+        help="Suppress integration pipeline seed POSTs when set; poll for externally seeded pipelines instead.",
     ),
 ]
 

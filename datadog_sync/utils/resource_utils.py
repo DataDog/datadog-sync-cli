@@ -27,6 +27,7 @@ log = logging.getLogger(LOGGER_NAME)
 
 DEFAULT_TAGS = ["managed_by:datadog-sync"]
 
+FAILURE_CLASS_DESTINATION_LIST_UNAVAILABLE = "destination_list_unavailable"
 FAILURE_CLASS_DESTINATION_METRIC_MISSING = "destination_metric_missing"
 FAILURE_CLASS_INTEGRATION_PIPELINE_BOOTSTRAP_REQUIRED = "integration_pipeline_bootstrap_required"
 FAILURE_CLASS_STALE_DEPENDENCY = "stale_dependency"
@@ -108,6 +109,27 @@ class CustomClientHTTPError(Exception):
         super().__init__(f"{response.status} {response.message} - {message}")
         self.status_code = response.status
         self.response_body = message
+
+
+class DestinationListUnavailable(Exception):
+    """A pipeline list failure with diagnostics safe for logs and resource outcomes."""
+
+    def __init__(self, error: Exception):
+        if isinstance(error, CustomClientHTTPError):
+            diagnostic = f"HTTP {error.status_code}"
+            if error.status_code == 403:
+                diagnostic += "; check logs_read_config permission"
+        elif isinstance(error, aiohttp.ClientResponseError):
+            diagnostic = f"HTTP {error.status}"
+            if error.status == 403:
+                diagnostic += "; check logs_read_config permission"
+        elif isinstance(error, asyncio.TimeoutError):
+            diagnostic = "timeout"
+        elif isinstance(error, aiohttp.ClientError):
+            diagnostic = "transport error"
+        else:
+            diagnostic = "unexpected list error"
+        super().__init__(f"Destination integration pipeline list unavailable: {diagnostic}")
 
 
 class LogsPipelinesOrderIdsComparator(BaseOperator):
