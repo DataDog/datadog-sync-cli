@@ -289,6 +289,7 @@ _ID_FILE_STATE_LOAD_SUPPORTED_TYPES = frozenset(
         "logs_restriction_queries",
         "dashboards",
         "users",
+        "synthetics_tests",
     }
 )
 """Resource types eligible for --id-file on the sync command with --minimize-reads.
@@ -322,6 +323,11 @@ key is derivable from the ID (matches storage.get_single's key construction).
 - users: state files are keyed by source user ID on both origins
   (users.<id>.json). Scope state only; keep selection filters and lazy role
   dependency loading unchanged. This does not enable ID-targeted import.
+- synthetics_tests: state key is <public_id>#<monitor_id>; supply the full
+  composite key, not the public_id used by selection filters. Storage layout:
+  resources/source/synthetics_tests.<public_id>#<monitor_id>.json. Cross-test
+  lookups list keys and lazily load referenced tests, not the full population.
+  This enables state-load scoping only, not ID-targeted import.
 
 Do NOT widen by config — code-level allowlist forces explicit review.
 """
