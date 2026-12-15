@@ -40,7 +40,7 @@ from datadog_sync.model.downtimes import Downtimes
 from datadog_sync.model.downtime_schedules import DowntimeSchedules
 from datadog_sync.utils.custom_client import CustomClient
 from datadog_sync.utils.base_resource import BaseResource
-from datadog_sync.utils.log import Log
+from datadog_sync.utils.log import Log, log_once
 from datadog_sync.utils.filter import Filter, load_filter_file, process_filters, EXACT_MATCH_OPERATOR
 from datadog_sync.utils.resource_utils import CustomClientHTTPError
 from datadog_sync.utils.import_state import ImportState
@@ -171,7 +171,7 @@ class Configuration(object):
                     sys.exit(1)
             self.logger.info("DDR verified successfully")
         else:
-            self.logger.warning("DDR verification skipped.")
+            log_once(self.logger, "info", "DDR verification skipped.")
 
         if cmd in [Command.IMPORT] and self.send_metrics:
             await self.source_client.send_metric(f"{cmd.value}.start")
@@ -557,7 +557,7 @@ def build_config(cmd: Command, **kwargs: Optional[Any]) -> Configuration:
             source_auth["appKeyAuth"] = k
         logger.info("Source authentication: Using API Key + App Key")
     else:
-        logger.warning("Source authentication: No credentials provided")
+        log_once(logger, "warning", "Source authentication: No credentials provided")
 
     source_client = CustomClient(
         source_api_url,
@@ -580,7 +580,7 @@ def build_config(cmd: Command, **kwargs: Optional[Any]) -> Configuration:
             destination_auth["appKeyAuth"] = k
         logger.info("Destination authentication: Using API Key + App Key")
     else:
-        logger.warning("Destination authentication: No credentials provided")
+        log_once(logger, "warning", "Destination authentication: No credentials provided")
 
     destination_client = CustomClient(
         destination_api_url,
@@ -656,7 +656,7 @@ def build_config(cmd: Command, **kwargs: Optional[Any]) -> Configuration:
         for aws_config_property in AWS_CONFIG_PROPERTIES:
             property_value = kwargs.get(aws_config_property, None)
             if not property_value:
-                logger.warning(f"Missing AWS configuration parameter: {aws_config_property}")
+                log_once(logger, "info", f"Missing AWS configuration parameter: {aws_config_property}")
             config[aws_config_property] = property_value
     elif storage_type == GCS_STORAGE_TYPE:
         logger.info("Using GCS to store state files")
@@ -671,7 +671,7 @@ def build_config(cmd: Command, **kwargs: Optional[Any]) -> Configuration:
         for gcs_config_property in GCS_CONFIG_PROPERTIES:
             property_value = kwargs.get(gcs_config_property, None)
             if not property_value:
-                logger.warning(f"Missing GCS configuration parameter: {gcs_config_property}")
+                log_once(logger, "info", f"Missing GCS configuration parameter: {gcs_config_property}")
             config[gcs_config_property] = property_value
     elif storage_type == AZURE_STORAGE_TYPE:
         logger.info("Using Azure Blob Storage to store state files")
@@ -688,7 +688,7 @@ def build_config(cmd: Command, **kwargs: Optional[Any]) -> Configuration:
         for azure_config_property in AZURE_CONFIG_PROPERTIES:
             property_value = kwargs.get(azure_config_property, None)
             if not property_value:
-                logger.warning(f"Missing Azure configuration parameter: {azure_config_property}")
+                log_once(logger, "info", f"Missing Azure configuration parameter: {azure_config_property}")
             config[azure_config_property] = property_value
     elif storage_type == LOCAL_STORAGE_TYPE:
         logger.info("Using local filesystem to store state files")
