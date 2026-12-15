@@ -13,6 +13,7 @@ from click.testing import CliRunner
 from datadog_sync.cli import cli
 from datadog_sync.constants import Command
 from datadog_sync.model.logs_indexes import LogsIndexes
+from datadog_sync.utils.resource_utils import check_diff, prep_resource
 
 
 @pytest.mark.parametrize(
@@ -88,3 +89,14 @@ def test_unset_alter_flex_logs_retention_days_preserves_existing_field(mock_conf
     asyncio.run(LogsIndexes(mock_config).pre_resource_action_hook("index-test", resource))
 
     assert resource["num_flex_logs_retention_days"] == 30
+
+
+@pytest.mark.parametrize("retention_days,has_diff", [(0, False), (None, False), (7, True)])
+def test_flex_retention_default_does_not_cause_diff(retention_days, has_diff):
+    source = {"name": "index-test"}
+    destination = dict(source, num_flex_logs_retention_days=retention_days)
+
+    prep_resource(LogsIndexes.resource_config, source)
+    prep_resource(LogsIndexes.resource_config, destination)
+
+    assert bool(check_diff(LogsIndexes.resource_config, source, destination)) is has_diff

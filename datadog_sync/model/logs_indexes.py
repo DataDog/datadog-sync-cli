@@ -20,7 +20,8 @@ class LogsIndexes(BaseResource):
         excluded_attributes=[
             "is_rate_limited",
         ],
-        non_nullable_attr=["daily_limit"],
+        non_nullable_attr=["daily_limit", "num_flex_logs_retention_days"],
+        null_values={"num_flex_logs_retention_days": [0]},
         resource_mapping_key="name",
     )
     # Additional LogsIndexes specific attributes
