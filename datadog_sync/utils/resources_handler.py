@@ -22,6 +22,8 @@ from datadog_sync.constants import LOGGER_NAME, TRUE, FALSE, FORCE, Command, Ori
 from datadog_sync.model.roles import BUILTIN_ROLE_NAMES
 from datadog_sync.utils.resource_utils import (
     CustomClientHTTPError,
+    DestinationListUnavailable,
+    FAILURE_CLASS_DESTINATION_LIST_UNAVAILABLE,
     FilteredResource,
     ResourceConnectionError,
     SkipResource,
@@ -234,6 +236,8 @@ class ResourcesHandler:
         """
         import aiohttp
 
+        if isinstance(err, DestinationListUnavailable):
+            return str(err), FAILURE_CLASS_DESTINATION_LIST_UNAVAILABLE
         if isinstance(err, SkipResource):
             return err.outcome_reason or type(err).__name__, err.failure_class or "unknown"
         if isinstance(err, CustomClientHTTPError):

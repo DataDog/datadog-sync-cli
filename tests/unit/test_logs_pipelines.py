@@ -4,13 +4,18 @@
 # Copyright 2019 Datadog, Inc.
 
 import asyncio
-from unittest.mock import AsyncMock, patch
+import json
+from copy import deepcopy
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import pytest
 
 from datadog_sync.model.logs_pipelines import LogsPipelines
 from datadog_sync.utils.resource_utils import (
     FAILURE_CLASS_INTEGRATION_PIPELINE_BOOTSTRAP_REQUIRED,
+    CustomClientHTTPError,
     SkipResource,
 )
 
@@ -35,10 +40,10 @@ def _make_dest_pipeline(name="nginx"):
     }
 
 
-# ── R/G 1: override URL used when destination_logs_intake_url is set ──────────
+# An intake override leaves integration creation to external seeding.
 
 
-def test_override_url_used_when_set(mock_config):
+def test_override_suppresses_both_posts_and_polls_until_discovery(mock_config):
     override_url = "https://evp.example/v2/track/logs/org/42"
     mock_config.destination_logs_intake_url = override_url
 
@@ -46,24 +51,23 @@ def test_override_url_used_when_set(mock_config):
     lp.destination_integration_pipelines = {}
 
     dest_pipeline = _make_dest_pipeline()
-    mock_config.destination_client.get = AsyncMock(return_value=[dest_pipeline])
+    mock_config.destination_client.get = AsyncMock(side_effect=[[], [], [dest_pipeline]])
     mock_config.destination_client.post_unauthenticated = AsyncMock()
     mock_config.destination_client.post = AsyncMock()
     mock_config.destination_client.put = AsyncMock(return_value=_make_dest_pipeline())
 
     resource = _make_integration_resource()
 
-    with patch("datadog_sync.model.logs_pipelines.sleep", new_callable=AsyncMock):
-        asyncio.run(lp.create_resource("src-nginx", resource))
+    with patch("datadog_sync.model.logs_pipelines.sleep", new_callable=AsyncMock) as wait:
+        result_id, result = asyncio.run(lp.create_resource("src-nginx", resource))
 
-    mock_config.destination_client.post_unauthenticated.assert_awaited_once()
-    call_args = mock_config.destination_client.post_unauthenticated.call_args
-    assert call_args[0][0] == override_url
-    assert call_args[0][1]["ddsource"] == "nginx"
-
-    # The subdomain path must NOT be used
-    for call in mock_config.destination_client.post.call_args_list:
-        assert call[0][0] != lp.logs_intake_path, "subdomain POST path must not be called when override is set"
+    assert result_id == "src-nginx"
+    assert result["id"] == "dest-nginx"
+    assert mock_config.destination_client.get.await_count == 3
+    assert wait.await_count == 2
+    assert all(call.args == (5,) for call in wait.await_args_list)
+    mock_config.destination_client.post_unauthenticated.assert_not_awaited()
+    mock_config.destination_client.post.assert_not_awaited()
 
 
 # ── R/G 2: subdomain path used when no override ───────────────────────────────
@@ -159,13 +163,14 @@ def test_invalid_pipeline_no_intake_post(mock_config):
 
 
 def test_integration_pipeline_intake_failure_raises_typed_bootstrap_skip(mock_config):
-    mock_config.destination_logs_intake_url = "https://evp.example/v2/track/logs/org/42"
+    mock_config.destination_logs_intake_url = None
+    mock_config.destination_client.url_object.subdomain = "api"
 
     lp = LogsPipelines(mock_config)
     lp.destination_integration_pipelines = {}
 
-    mock_config.destination_client.post_unauthenticated = AsyncMock(side_effect=RuntimeError("intake unavailable"))
-    mock_config.destination_client.post = AsyncMock()
+    mock_config.destination_client.post_unauthenticated = AsyncMock()
+    mock_config.destination_client.post = AsyncMock(side_effect=RuntimeError("intake unavailable"))
 
     with pytest.raises(SkipResource) as exc_info:
         asyncio.run(lp.create_resource("src-nginx", _make_integration_resource()))
@@ -176,8 +181,8 @@ def test_integration_pipeline_intake_failure_raises_typed_bootstrap_skip(mock_co
         "pipeline_name": "nginx",
         "ddsource": "nginx",
     }
-    mock_config.destination_client.post_unauthenticated.assert_awaited_once()
-    mock_config.destination_client.post.assert_not_awaited()
+    mock_config.destination_client.post_unauthenticated.assert_not_awaited()
+    mock_config.destination_client.post.assert_awaited_once()
 
 
 def test_integration_pipeline_not_observed_after_intake_raises_typed_bootstrap_skip(mock_config):
@@ -538,3 +543,236 @@ def test_update_invalid_pipeline_short_circuit_unchanged(mock_config):
     assert _id == "src-cron"
     assert result["__datadog_sync_invalid"] is True
     mock_config.destination_client.put.assert_not_awaited()
+
+
+_SECRET = "secret-body https://user:password@example.test/?api_key=secret-key"
+
+
+def _list_error(kind):
+    if kind in ("403", "503"):
+        return CustomClientHTTPError(SimpleNamespace(status=int(kind), message=_SECRET), message=_SECRET)
+    if kind == "timeout":
+        return asyncio.TimeoutError(_SECRET)
+    if kind == "transport":
+        return aiohttp.ClientConnectionError(_SECRET)
+    return RuntimeError(_SECRET)
+
+
+def _assert_safe_list_failure(error, kind):
+    from datadog_sync.utils.resources_handler import ResourcesHandler
+
+    assert not isinstance(error, SkipResource)
+    reason, failure_class = ResourcesHandler._sanitize_reason(error)
+    assert failure_class == "destination_list_unavailable"
+    assert "destination" in reason.lower()
+    if kind in ("403", "503"):
+        assert f"HTTP {kind}" in reason
+    elif kind == "timeout":
+        assert "timeout" in reason.lower()
+    elif kind == "transport":
+        assert "transport" in reason.lower()
+    if kind == "403":
+        assert "logs_read_config" in reason
+    for secret in ("secret-body", "user:password", "secret-key", "example.test"):
+        assert secret not in str(error)
+        assert secret not in reason
+
+
+@pytest.mark.parametrize("kind", ["403", "503", "transport", "timeout", "unexpected"])
+@pytest.mark.parametrize("mode", ["create", "invalid-create", "update", "destination-read-only", "invalid-update"])
+def test_initial_list_error_blocks_integrations_even_with_stale_state(mock_config, kind, mode):
+    from datadog_sync.utils.resources_handler import ResourcesHandler
+
+    name = "cron" if "invalid" in mode else "nginx"
+    resource = _make_integration_resource(name)
+    if mode == "destination-read-only":
+        resource["is_read_only"] = False
+    lp = LogsPipelines(mock_config)
+    old_pipeline = _make_dest_pipeline(name)
+    lp.destination_integration_pipelines = {name: old_pipeline}
+    if "update" in mode or mode == "destination-read-only":
+        mock_config.state.destination[lp.resource_type][resource["id"]] = deepcopy(old_pipeline)
+        if mode == "update":
+            mock_config.state.destination[lp.resource_type][resource["id"]]["is_read_only"] = False
+        if mode == "invalid-update":
+            mock_config.state.destination[lp.resource_type][resource["id"]]["__datadog_sync_invalid"] = True
+    state_before = deepcopy(mock_config.state.destination)
+    mock_config.destination_client.get = AsyncMock(side_effect=_list_error(kind))
+    mock_config.destination_client.post = AsyncMock()
+    mock_config.destination_client.post_unauthenticated = AsyncMock()
+    mock_config.destination_client.put = AsyncMock()
+    mock_config.resources = {lp.resource_type: lp}
+    handler = ResourcesHandler(mock_config)
+    asyncio.run(handler._pre_apply_hook_cb(lp.resource_type))
+
+    action = lp.create_resource if "create" in mode else lp.update_resource
+    with pytest.raises(Exception) as raised:
+        asyncio.run(action(resource["id"], resource))
+    _assert_safe_list_failure(raised.value, kind)
+    assert lp.destination_integration_pipelines == {}
+    assert mock_config.state.destination == state_before
+    mock_config.destination_client.post.assert_not_awaited()
+    mock_config.destination_client.post_unauthenticated.assert_not_awaited()
+    mock_config.destination_client.put.assert_not_awaited()
+    for secret in ("secret-body", "user:password", "secret-key", "example.test"):
+        assert secret not in str(mock_config.logger.mock_calls)
+
+
+@pytest.mark.parametrize("kind", ["403", "503", "transport", "timeout", "unexpected"])
+@pytest.mark.parametrize("override", [None, "https://managed.example/intake"])
+def test_polling_list_error_is_failure_not_bootstrap(mock_config, kind, override):
+    mock_config.destination_logs_intake_url = override
+    mock_config.destination_client.url_object.subdomain = "api"
+    mock_config.destination_client.get = AsyncMock(side_effect=[[], [], _list_error(kind)])
+    mock_config.destination_client.post = AsyncMock()
+    mock_config.destination_client.post_unauthenticated = AsyncMock()
+    lp = LogsPipelines(mock_config)
+
+    async def run():
+        await lp.pre_apply_hook()
+        return await lp.create_resource("src-nginx", _make_integration_resource())
+
+    with patch("datadog_sync.model.logs_pipelines.sleep", new_callable=AsyncMock) as wait:
+        with pytest.raises(Exception) as raised:
+            asyncio.run(run())
+    _assert_safe_list_failure(raised.value, kind)
+    assert wait.await_count == 1
+    assert mock_config.destination_client.get.await_count == 3
+    assert not mock_config.state.destination[lp.resource_type]
+    mock_config.destination_client.post_unauthenticated.assert_not_awaited()
+    assert mock_config.destination_client.post.await_count == (0 if override else 1)
+
+
+def test_successful_refresh_clears_error_and_replaces_stale_cache(mock_config):
+    from datadog_sync.utils.resources_handler import ResourcesHandler
+
+    mock_config.destination_logs_intake_url = "https://managed.example/intake"
+    mock_config.destination_client.get = AsyncMock(side_effect=[_list_error("403"), [_make_dest_pipeline()], []])
+    lp = LogsPipelines(mock_config)
+    lp.destination_integration_pipelines = {"stale": _make_dest_pipeline("stale")}
+    mock_config.resources = {lp.resource_type: lp}
+    handler = ResourcesHandler(mock_config)
+    asyncio.run(handler._pre_apply_hook_cb(lp.resource_type))
+    assert lp.destination_integration_pipelines == {}
+    asyncio.run(lp.pre_apply_hook())
+    assert set(lp.destination_integration_pipelines) == {"nginx"}
+    result_id, result = asyncio.run(lp.create_resource("src-nginx", _make_integration_resource()))
+    assert result_id == "src-nginx"
+    assert result["id"] == "dest-nginx"
+    asyncio.run(lp.pre_apply_hook())
+    assert lp.destination_integration_pipelines == {}
+    _, invalid = asyncio.run(lp.create_resource("src-cron", _make_integration_resource("cron")))
+    assert invalid["__datadog_sync_invalid"] is True
+
+
+def test_override_absence_preserves_poll_budget_and_bootstrap_details(mock_config):
+    mock_config.destination_logs_intake_url = "https://managed.example/intake"
+    mock_config.destination_client.get = AsyncMock(return_value=[])
+    mock_config.destination_client.post = AsyncMock()
+    mock_config.destination_client.post_unauthenticated = AsyncMock()
+    lp = LogsPipelines(mock_config)
+    lp.destination_integration_pipelines = {}
+    with patch("datadog_sync.model.logs_pipelines.sleep", new_callable=AsyncMock) as wait:
+        with pytest.raises(SkipResource) as raised:
+            asyncio.run(lp.create_resource("src-nginx", _make_integration_resource()))
+    assert raised.value.failure_class == FAILURE_CLASS_INTEGRATION_PIPELINE_BOOTSTRAP_REQUIRED
+    assert raised.value.outcome_details == {"pipeline_name": "nginx", "ddsource": "nginx"}
+    assert mock_config.destination_client.get.await_count == 12
+    assert wait.await_count == 12
+    assert all(call.args == (5,) for call in wait.await_args_list)
+    mock_config.destination_client.post.assert_not_awaited()
+    mock_config.destination_client.post_unauthenticated.assert_not_awaited()
+
+
+def test_custom_create_and_update_survive_destination_list_error(mock_config):
+    from datadog_sync.utils.resources_handler import ResourcesHandler
+
+    lp = LogsPipelines(mock_config)
+    mock_config.resources = {lp.resource_type: lp}
+    mock_config.destination_client.get = AsyncMock(side_effect=_list_error("403"))
+    asyncio.run(ResourcesHandler(mock_config)._pre_apply_hook_cb(lp.resource_type))
+    resource = {"id": "src-custom", "name": "custom", "is_read_only": False, "processors": []}
+    destination = dict(resource, id="dest-custom")
+    mock_config.destination_client.post = AsyncMock(return_value=destination)
+    mock_config.destination_client.put = AsyncMock(return_value=destination)
+    assert asyncio.run(lp.create_resource("src-custom", resource)) == ("src-custom", destination)
+    mock_config.state.destination[lp.resource_type]["src-custom"] = destination
+    assert asyncio.run(lp.update_resource("src-custom", resource)) == ("src-custom", destination)
+    mock_config.destination_client.post.assert_awaited_once()
+    mock_config.destination_client.put.assert_awaited_once()
+
+
+@pytest.mark.parametrize("kind", ["403", "503", "transport"])
+@pytest.mark.parametrize(
+    "mode", ["create", "mapped-drift", "mapped-no-diff", "destination-read-only", "invalid", "poll"]
+)
+def test_list_error_actual_json_failure_and_accounting(mock_config, capsys, kind, mode):
+    from datadog_sync.utils.resources_handler import ResourcesHandler
+    from datadog_sync.utils.workers import Counter
+
+    mock_config.command = "sync"
+    mock_config.emit_json = True
+    mock_config.destination_logs_intake_url = "https://managed.example/intake"
+    mock_config.destination_client.post = AsyncMock()
+    mock_config.destination_client.post_unauthenticated = AsyncMock()
+    mock_config.destination_client.put = AsyncMock()
+    lp = LogsPipelines(mock_config)
+    resource = _make_integration_resource("cron" if mode == "invalid" else "nginx")
+    if mode not in ("create", "poll"):
+        destination = deepcopy(resource)
+        destination["id"] = "dest-pipeline"
+        if mode == "mapped-drift":
+            destination["is_enabled"] = False
+            resource["is_enabled"] = True
+        elif mode == "destination-read-only":
+            resource["is_read_only"] = False
+        elif mode == "invalid":
+            destination["__datadog_sync_invalid"] = True
+        mock_config.state.destination[lp.resource_type][resource["id"]] = destination
+    mock_config.state.source[lp.resource_type][resource["id"]] = resource
+    mock_config.state.destination.setdefault(lp.resource_type, {})
+    state_before = deepcopy(mock_config.state.destination)
+    mock_config.resources = {lp.resource_type: lp}
+    lp._send_action_metrics = AsyncMock()
+    handler = ResourcesHandler(mock_config)
+    handler.sorter = MagicMock()
+    handler.worker = SimpleNamespace(counter=Counter())
+    mock_config.destination_client.get = AsyncMock(
+        side_effect=[[], _list_error(kind)] if mode == "poll" else _list_error(kind)
+    )
+
+    async def run():
+        await handler._pre_apply_hook_cb(lp.resource_type)
+        await handler._apply_resource_cb([lp.resource_type, resource["id"]])
+
+    asyncio.run(run())
+    records = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert len(records) == 1
+    outcome = records[0]
+    assert outcome["type"] == "outcome"
+    assert outcome["status"] == "failure"
+    assert outcome["failure_class"] == "destination_list_unavailable"
+    assert outcome["id"] == resource["id"]
+    assert "integration_pipeline_bootstrap_required" not in json.dumps(outcome)
+    assert handler.worker.counter.failure == 1
+    assert handler.worker.counter.skipped == 0
+    assert handler.worker.counter.successes == 0
+    assert handler.outcome_counts == {"failure": 1}
+    assert handler.worker.counter.failed_ids_by_type[lp.resource_type] == [resource["id"]]
+    assert mock_config.state.destination == state_before
+    lp._send_action_metrics.assert_awaited_once_with("sync", resource["id"], "failure")
+    for secret in ("secret-body", "user:password", "secret-key", "example.test"):
+        assert secret not in json.dumps(outcome)
+        assert secret not in str(mock_config.logger.mock_calls)
+    if kind == "403":
+        assert "logs_read_config" in outcome["reason"]
+    mock_config.destination_client.post.assert_not_awaited()
+    mock_config.destination_client.post_unauthenticated.assert_not_awaited()
+    mock_config.destination_client.put.assert_not_awaited()
+
+
+def test_destination_list_requests_redacted_client_errors(mock_config):
+    mock_config.destination_client.get = AsyncMock(return_value=[])
+    lp = LogsPipelines(mock_config)
+    asyncio.run(lp.pre_apply_hook())
+    mock_config.destination_client.get.assert_awaited_once_with(lp.resource_config.base_path, redact_errors=True)
