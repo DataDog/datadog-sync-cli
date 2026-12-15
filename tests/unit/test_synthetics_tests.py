@@ -20,6 +20,8 @@ from collections import defaultdict
 import pytest
 from unittest.mock import AsyncMock, MagicMock
 from datadog_sync.model.synthetics_tests import SyntheticsTests
+from datadog_sync.utils.base_resource import ResourceConnectionResult
+from datadog_sync.utils.resources_handler import ResourcesHandler
 from datadog_sync.utils.configuration import Configuration
 from datadog_sync.utils.resource_utils import ResourceConnectionError
 from datadog_sync.utils.workers import Counter
@@ -593,3 +595,72 @@ class TestSyntheticsTestsConnectResourcesDrop:
         t = self._make_test(drop=True)
         binding = {"principals": ["role:role-gone"], "relation": "editor"}
         assert t.extract_source_ids("principals", binding, "roles") == ["role-gone"]
+
+
+@pytest.mark.parametrize("has_destination", [True, False])
+def test_apply_self_referencing_variables_skips_unchanged_update_but_preserves_create(mock_config, has_destination):
+    source_id = "abc-123-def#12345"
+    source = {
+        "public_id": "abc-123-def",
+        "type": "api",
+        "config": {"variables": [{"pattern": "abc-123-def.{{ random }}", "example": "abc-123-def.example"}]},
+    }
+    destination = copy.deepcopy(source)
+    destination["public_id"] = "xyz-456-uvw"
+    destination["config"]["variables"][0] = {
+        "pattern": "xyz-456-uvw.{{ random }}",
+        "example": "xyz-456-uvw.example",
+    }
+    destination["metadata"] = {"disaster_recovery": {"source_public_id": "abc-123-def", "source_status": "live"}}
+    model = SyntheticsTests(mock_config)
+    model.connect_resources = MagicMock(return_value=ResourceConnectionResult())
+    model._update_resource = AsyncMock()
+    model._create_resource = AsyncMock()
+    model._send_action_metrics = AsyncMock()
+    mock_config.resources = {model.resource_type: model}
+    mock_config.state.source[model.resource_type][source_id] = copy.deepcopy(source)
+    if has_destination:
+        mock_config.state.destination[model.resource_type][source_id] = destination
+    handler = ResourcesHandler(mock_config)
+    handler.worker = MagicMock()
+    handler.sorter = MagicMock()
+    handler._emit = MagicMock()
+
+    asyncio.run(handler._apply_resource_cb([model.resource_type, source_id]))
+
+    model._update_resource.assert_not_awaited()
+    handler.worker.counter.increment_failure.assert_not_called()
+    assert mock_config.state.source[model.resource_type][source_id] == source
+    if has_destination:
+        model._create_resource.assert_not_awaited()
+        handler.worker.counter.increment_skipped.assert_called_once()
+        assert "No differences detected" in mock_config.logger.info.call_args.args[0]
+    else:
+        model._create_resource.assert_awaited_once()
+        assert model._create_resource.call_args.args[1]["config"] == source["config"]
+
+
+def test_pre_hook_variable_replacement_is_idempotent_with_update(mock_config):
+    source_id = "abc-123-def#12345"
+    resource = {
+        "public_id": "abc-123-def",
+        "type": "api",
+        "config": {"variables": [{"pattern": "abc-123-def.{{ random }}", "example": "abc-123-def.example"}]},
+    }
+    mock_config.state.source["synthetics_tests"][source_id] = copy.deepcopy(resource)
+    mock_config.state.destination["synthetics_tests"][source_id] = {"public_id": "xyz-456-uvw"}
+    model = SyntheticsTests(mock_config)
+    model._replicate_files = AsyncMock()
+    model._update_test = AsyncMock(return_value={})
+
+    asyncio.run(model.pre_resource_action_hook(source_id, resource))
+    expected = copy.deepcopy(resource)
+    assert expected["config"]["variables"][0] == {
+        "pattern": "xyz-456-uvw.{{ random }}",
+        "example": "xyz-456-uvw.example",
+    }
+    asyncio.run(model.pre_resource_action_hook(source_id, resource))
+    asyncio.run(model.update_resource(source_id, resource))
+
+    assert resource == expected
+    model._update_test.assert_awaited_once_with(mock_config.destination_client, "xyz-456-uvw", expected)

@@ -279,6 +279,10 @@ class SyntheticsTests(BaseResource):
         return f"{resource['public_id']}#{resource['monitor_id']}", resource
 
     async def pre_resource_action_hook(self, _id, resource: Dict) -> None:
+        if _id in self.config.state.destination[self.resource_type]:
+            destination = self.config.state.destination[self.resource_type][_id]
+            self._replace_variable_public_id(resource, _id.split("#")[0], destination["public_id"])
+
         # Inject metadata.disaster_recovery so diff/sync compares source status with
         # destination's metadata.disaster_recovery.source_status and triggers update when they differ.
         source = self.config.state.source[self.resource_type].get(_id, resource)
