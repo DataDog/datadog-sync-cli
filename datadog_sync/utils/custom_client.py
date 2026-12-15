@@ -20,6 +20,7 @@ import certifi
 from collections import Counter as _StdCounter
 from datadog_sync.constants import DDR_Status, LOGGER_NAME, Metrics
 from datadog_sync.utils.resource_utils import CustomClientHTTPError
+from datadog_sync.utils.log import log_once
 
 log = logging.getLogger(LOGGER_NAME)
 
@@ -198,9 +199,11 @@ class CustomClient:
                 connector=aiohttp.TCPConnector(ssl=ssl_context), trust_env=self.trust_env
             )
         else:
-            log.warning(
+            log_once(
+                log,
+                "info",
                 "WARNING: SSL certificate verification is disabled. "
-                "This is insecure and should only be used in trusted environments."
+                "This is insecure and should only be used in trusted environments.",
             )
             self.session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=False), trust_env=self.trust_env)
 
@@ -217,9 +220,11 @@ class CustomClient:
             if self.metrics_available:
                 log.info("Metrics enabled: Using API keys for /api/v2/series endpoint")
             else:
-                log.warning(
+                log_once(
+                    log,
+                    "warning",
                     "Metrics disabled: /api/v2/series endpoint requires DD-API-KEY and DD-APPLICATION-KEY headers. "
-                    "Provide --source-api-key/--source-app-key to enable metrics."
+                    "Provide --source-api-key/--source-app-key to enable metrics.",
                 )
 
     async def _end_session(self):
