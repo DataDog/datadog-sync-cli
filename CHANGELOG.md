@@ -1,5 +1,17 @@
 # Changelog
 
+## 7.0.10 / 2026-12-15
+
+### Fixed
+* Avoid no-op updates for logs indexes and synthetics tests with self-referencing variables by @nathantournant in https://github.com/DataDog/datadog-sync-cli/pull/779
+* monitors: remap RUM application ids in queries by @nathantournant in https://github.com/DataDog/datadog-sync-cli/pull/776
+* Fail loudly when the destination pipeline list cannot be read by @nathantournant in https://github.com/DataDog/datadog-sync-cli/pull/777
+### Added
+* Log the changed attribute paths when a resource is updated by @nathantournant in https://github.com/DataDog/datadog-sync-cli/pull/778
+
+
+**Full Changelog**: https://github.com/DataDog/datadog-sync-cli/compare/7.0.9...7.0.10
+
 ## 7.0.9 / 2026-12-11
 
 ### Fixed
