@@ -936,3 +936,165 @@ class TestMonitorsConnectResourcesDrop:
         m = self._make_monitors(drop=True)
         binding = {"principals": ["role:role-gone"], "relation": "editor"}
         assert m.extract_source_ids("principals", binding, "roles") == ["role-gone"]
+
+
+class TestMonitorsRumApplicationRemap:
+    SRC = "11111111-1111-4111-8111-111111111111"
+    SRC2 = "22222222-2222-4222-8222-222222222222"
+    DST = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    DST2 = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+
+    def _make_monitors(self, skip_failed=False):
+        config = MagicMock()
+        config.state.source = defaultdict(dict)
+        config.state.destination = defaultdict(dict)
+        config.state.destination["rum_applications"] = {
+            self.SRC: {"id": self.DST},
+            self.SRC2: {"id": self.DST2},
+        }
+        config.skip_failed_resource_connections = skip_failed
+        config.drop_unresolvable_principals = False
+        return Monitors(config)
+
+    @pytest.mark.parametrize("monitor_type", ["rum alert", "error-tracking alert"])
+    @pytest.mark.parametrize("value", ["{a}", '"{a}"', "({a} OR {b})"])
+    def test_remap_application_id_clauses(self, monitor_type, value):
+        monitors = self._make_monitors()
+        query = f"@application.id:{value.format(a=self.SRC, b=self.SRC2)}"
+        resource = {"type": monitor_type, "query": query}
+
+        assert monitors.connect_id("query", resource, "rum_applications") == []
+        assert resource["query"] == query.replace(self.SRC, self.DST).replace(self.SRC2, self.DST2)
+
+    def test_error_tracking_query(self):
+        monitors = self._make_monitors()
+        query = f'error-tracking("@application.id:{self.SRC}").source("all").rollup("count").last("5m") > 0'
+        resource = {"type": "error-tracking alert", "query": query}
+
+        monitors.connect_resources("1", resource)
+
+        assert resource["query"] == query.replace(self.SRC, self.DST)
+
+    @pytest.mark.parametrize("monitor_type", ["rum alert", "error-tracking alert"])
+    def test_formula_variables_remapped(self, monitor_type):
+        monitors = self._make_monitors()
+        resource = {
+            "type": monitor_type,
+            "query": 'formula("query1 + query2").last("5m") > 0',
+            "options": {
+                "variables": [
+                    {"name": "query1", "search": {"query": f"@application.id:{self.SRC}"}},
+                    {"name": "query2", "search": {"query": f"@application.id:{self.SRC2}"}},
+                ]
+            },
+        }
+
+        monitors.connect_resources("1", resource)
+
+        assert [v["search"]["query"] for v in resource["options"]["variables"]] == [
+            f"@application.id:{self.DST}",
+            f"@application.id:{self.DST2}",
+        ]
+        assert monitors.resource_config.resource_connections["rum_applications"] == [
+            "query",
+            "options.variables.search.query",
+        ]
+
+    @pytest.mark.parametrize("skip_failed", [False, True])
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_unmapped_uuid_failure(self, skip_failed, nested):
+        monitors = self._make_monitors(skip_failed=skip_failed)
+        monitors.config.state.destination["rum_applications"].clear()
+        search = {"query": f"@application.id:{self.SRC}"}
+        resource = {"type": "rum alert", **search}
+        if nested:
+            resource["query"] = 'formula("query1").last("5m") > 0'
+            resource["options"] = {"variables": [{"search": search}]}
+        original = deepcopy(resource)
+
+        if skip_failed:
+            monitors.connect_resources("1", resource)
+        else:
+            with pytest.raises(ResourceConnectionError, match=f"rum_applications.*{self.SRC}"):
+                monitors.connect_resources("1", resource)
+        assert resource == original
+
+    @pytest.mark.parametrize("monitor_type", ["log alert", "query alert"])
+    def test_other_types_untouched(self, monitor_type):
+        monitors = self._make_monitors()
+        monitors.config.state.destination["rum_applications"].clear()
+        resource = {
+            "type": monitor_type,
+            "query": f"@application.id:{self.SRC}",
+            "options": {"variables": [{"search": {"query": f"@application.id:{self.SRC2}"}}]},
+        }
+        original = deepcopy(resource)
+
+        monitors.connect_resources("1", resource)
+
+        assert resource == original
+        assert monitors.extract_source_ids("query", resource, "rum_applications") == []
+
+    def test_composite_unaffected_by_rum_application_state(self):
+        monitors = self._make_monitors()
+        monitors.config.state.destination["monitors"] = {"123": {"id": "456"}}
+        monitors.config.state.destination["rum_applications"]["456"] = {"id": "999"}
+        resource = {"type": "composite", "query": "123"}
+
+        monitors.connect_resources("1", resource)
+
+        assert resource["query"] == "456"
+        assert monitors.extract_source_ids("query", resource, "rum_applications") == []
+
+    @pytest.mark.parametrize(
+        "value", ["*", "not-a-uuid", '"*"', "(* OR not-a-uuid)", f"{SRC}*", f"*{SRC}", f"{SRC}?", f"prefix-{SRC}"]
+    )
+    def test_non_uuid_values_untouched(self, value):
+        monitors = self._make_monitors()
+        resource = {"type": "rum alert", "query": f"@application.id:{value}"}
+        original = deepcopy(resource)
+
+        assert monitors.connect_id("query", resource, "rum_applications") == []
+        monitors.connect_resources("1", resource)
+
+        assert resource == original
+        assert monitors.extract_source_ids("query", resource, "rum_applications") == []
+
+    def test_mapped_and_missing_ids_in_multiple_clauses(self):
+        monitors = self._make_monitors()
+        del monitors.config.state.destination["rum_applications"][self.SRC2]
+        query = f'@application.id:({self.SRC} OR {self.SRC2}) @application.id:"{self.SRC}"'
+        resource = {"type": "rum alert", "query": query}
+
+        assert monitors.connect_id("query", resource, "rum_applications") == [self.SRC2]
+        assert resource["query"] == query.replace(self.SRC, self.DST)
+
+    def test_only_application_id_clauses_remapped(self):
+        monitors = self._make_monitors()
+        query = f'rum("@session.id:{self.SRC} @application.id:{self.SRC2}") > 0'
+        resource = {"type": "rum alert", "query": query}
+
+        monitors.connect_resources("1", resource)
+
+        assert resource["query"] == query.replace(self.SRC2, self.DST2)
+        assert monitors.extract_source_ids("query", {"type": "rum alert", "query": query}, "rum_applications") == [
+            self.SRC2
+        ]
+
+    @pytest.mark.parametrize("monitor_type", ["rum alert", "error-tracking alert"])
+    def test_extract_source_ids_including_variables(self, monitor_type):
+        from datadog_sync.utils.resource_utils import find_attr
+
+        monitors = self._make_monitors()
+        resource = {
+            "type": monitor_type,
+            "query": f"@application.id:({self.SRC} OR {self.SRC2})",
+            "options": {"variables": [{"search": {"query": f'@application.id:"{self.SRC}"'}}]},
+        }
+        original = deepcopy(resource)
+        ids = []
+        for path in monitors.resource_config.resource_connections.get("rum_applications", []):
+            ids.extend(find_attr(path, "rum_applications", resource, monitors.extract_source_ids) or [])
+
+        assert ids == [self.SRC, self.SRC2, self.SRC]
+        assert resource == original
