@@ -55,6 +55,7 @@ class Users(BaseResource):
             "relationships.org",
             "relationships.team_roles",
         ],
+        included_attributes={"attributes": ["name", "email", "disabled", "handle", "service_account"]},
         resource_mapping_key="attributes.handle",
         # handle is read-only in v2 and popped from the create/update payload;
         # service_account is create-time routing metadata that is read-only after
