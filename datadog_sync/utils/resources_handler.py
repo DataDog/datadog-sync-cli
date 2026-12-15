@@ -6,6 +6,7 @@
 from __future__ import annotations
 import asyncio
 import logging
+import re
 import sys
 import time
 from asyncio import Semaphore
@@ -577,6 +578,10 @@ class ResourcesHandler:
                 if not diff:
                     raise SkipResource(_id, resource_type, "No differences detected.")
 
+                diff_paths = sorted(
+                    {re.sub(r"\[\d+\]", "", change.path()) for changes in diff.tree.values() for change in changes}
+                )[:20]
+                self.config.logger.info(f"{resource_type} {_id}: updating, diff paths: {diff_paths}")
                 self.config.logger.debug(f"Running update for {resource_type} with {_id}")
                 await r_class._update_resource(_id, resource)
                 if empty_binding_escalation:
