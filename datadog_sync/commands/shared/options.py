@@ -574,6 +574,24 @@ _refresh_destination_state_options = [
     ),
 ]
 
+_user_role_removal_options = [
+    option(
+        "--user-role-removal-mode",
+        type=Choice(["off", "dry-run", "apply"]),
+        default="off",
+        show_default=True,
+        help="Preview or apply tracked extra user role membership removals during sync/migrate. "
+        "Dry-run does not suppress ordinary sync writes.",
+    ),
+    option(
+        "--user-role-removal-max-percent",
+        type=IntRange(min=0, max=100),
+        default=5,
+        show_default=True,
+        help="Maximum percentage of selected existing users affected by role removals per invocation.",
+    ),
+]
+
 _sync_options = [
     option(
         "--alter-flex-logs-retention-days",
@@ -675,7 +693,7 @@ def refresh_destination_state_options(func: Callable) -> Callable:
 
 
 def sync_options(func: Callable) -> Callable:
-    return _build_options_helper(func, _sync_options)
+    return _build_options_helper(func, _sync_options + _user_role_removal_options)
 
 
 def _build_options_helper(func: Callable, options: List[Callable]) -> Callable:
