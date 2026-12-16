@@ -366,6 +366,41 @@ datadog-sync --read-only diffs ...
 datadog-sync --non-interactive --yes reset ...
 ```
 
+##### Opt-in user role membership removal
+
+By default, user synchronization only adds role memberships. For `sync` and `migrate`,
+`--user-role-removal-mode=off|dry-run|apply` (default `off`) can also remove extra
+memberships in destination roles tracked by sync state. Destination-only roles are
+retained. Users must be selected in `--resources`; dependency-only users and `diffs`
+do not activate removal.
+
+Preview first, inspect the logged destination user/role IDs and cap decision, then
+explicitly opt in to apply with the same selection and percentage:
+
+```sh
+datadog-sync sync --resources users --user-role-removal-mode=dry-run
+datadog-sync sync --resources users --user-role-removal-mode=apply
+```
+
+`--user-role-removal-max-percent` is an integer from 0 to 100, default **5**. Before
+any removal, the tool plans the full selected existing user population after filters
+and ID scoping, including unchanged and handle-matched existing users but excluding
+new creates. The cap is `floor(selected existing users × percentage / 100)` distinct
+affected users, not memberships: at 5%, 19 users allow zero, 20 allow one, and 216
+allow ten. This cap is **per invocation**, not aggregated across CLI processes.
+An exceeded cap or incomplete/invalid membership plan blocks all removals and exits
+with status 1, including in `dry-run`; ordinary attribute updates and additions may
+still proceed. **Dry-run previews removals only, not ordinary sync writes.**
+
+Planning uses fresh destination user detail reads. Apply rechecks memberships after
+additions, can only shrink the frozen removal candidates, and never removes a final
+role. Empty desired roles, unmapped original source roles, failed additions, or a
+failed/invalid recheck prevent that user's removals. Confirmed operations and fresh
+memberships are retained in state; failed deletions remain for retry. Reads and
+deletes are not atomic against concurrent external changes, so a race remains;
+avoid concurrent membership edits during apply. These options do not delete users
+or roles, and do not change release or deployment behavior.
+
 ##### Exit codes
 
 | Exit code | Meaning |
