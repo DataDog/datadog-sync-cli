@@ -127,6 +127,23 @@ class TestParseIdFileAcceptsNewTypes:
         result = _parse_id_file(str(payload_path), logging.getLogger("test"))
         assert result == {resource_type: ["metric.a", "metric.b"]}
 
+    @pytest.mark.parametrize("state_key", ["abc-def-ghi", ""])
+    def test_synthetics_tests_requires_composite_key(self, tmp_path, state_key):
+        import click
+
+        from datadog_sync.utils.configuration import _parse_id_file
+
+        payload_path = _write_payload(tmp_path, {"synthetics_tests": [state_key]})
+        with pytest.raises(click.UsageError, match="<public_id>#<monitor_id>"):
+            _parse_id_file(str(payload_path), Mock())
+
+    def test_other_types_still_accept_bare_ids(self, tmp_path):
+        from datadog_sync.utils.configuration import _ID_FILE_SUPPORTED_TYPES, _parse_id_file
+
+        payload = {resource_type: ["abc-def-ghi"] for resource_type in _ID_FILE_SUPPORTED_TYPES - {"synthetics_tests"}}
+        payload_path = _write_payload(tmp_path, payload)
+        assert _parse_id_file(str(payload_path), Mock()) == payload
+
     def test_mixed_types_all_supported(self, tmp_path):
         from datadog_sync.utils.configuration import _parse_id_file
         import logging
@@ -396,6 +413,118 @@ def test_logs_indexes_id_file_scopes_state_load_and_dump(tmp_path, mock_config):
     assert all(
         (base / "logs_indexes.index-unrelated.json").read_bytes() == body for base, body in unrelated_before.items()
     )
+
+
+@pytest.mark.parametrize("storage_type", ["local", "gcs"])
+def test_synthetics_tests_id_file_scopes_state_load_and_dump(tmp_path, storage_type):
+    from datadog_sync.constants import Command, Origin
+    from datadog_sync.utils.configuration import _ID_FILE_IMPORT_SUPPORTED_TYPES, build_config
+    from datadog_sync.utils.storage._base_storage import StorageData
+    from datadog_sync.utils.storage.gcs_bucket import GCSBucket
+    from datadog_sync.utils.storage.local_file import LocalFile
+
+    resource_type = "synthetics_tests"
+    state_key = "abc-def-ghi#123"
+    assert resource_type not in _ID_FILE_IMPORT_SUPPORTED_TYPES
+    data = StorageData()
+    for key in (state_key, "jkl-mno-pqr#456"):
+        data.source[resource_type][key] = {"public_id": key.split("#")[0], "monitor_id": int(key.split("#")[1])}
+        data.destination[resource_type][key] = {"public_id": "dst-abc-def", "monitor_id": 789}
+    src, dst = str(tmp_path / "source"), str(tmp_path / "destination")
+    payload = _write_payload(tmp_path, {resource_type: [state_key]})
+    blobs = {}
+    if storage_type == "local":
+        backend = LocalFile(src, dst, resource_per_file=True)
+    else:
+        with patch("datadog_sync.utils.storage.gcs_bucket.gcs_storage.Client") as client:
+            backend = GCSBucket(src, dst, resource_per_file=True, config={"gcs_bucket_name": "test-bucket"})
+        for origin, base in ((Origin.SOURCE, src), (Origin.DESTINATION, dst)):
+            for key, body in getattr(data, origin.value)[resource_type].items():
+                blob = Mock()
+                blob.download_as_text.return_value = json.dumps({key: body})
+                blobs[f"{base}/{resource_type}.{key}.json"] = blob
+        client.return_value.bucket.return_value.blob.side_effect = blobs.__getitem__
+    backend.put(Origin.ALL, data)
+    for blob in blobs.values():
+        blob.reset_mock()
+    if storage_type == "gcs":
+        backend.bucket.blob.reset_mock()
+
+    with patch("datadog_sync.utils.state.build_storage_backend", return_value=backend), patch.object(
+        backend, "get", side_effect=AssertionError("must not load full state")
+    ), patch.object(backend, "get_single", wraps=backend.get_single) as single, patch.object(
+        backend, "put", wraps=backend.put
+    ) as put, patch.object(
+        backend, "list_filenames", side_effect=AssertionError("must not list state")
+    ), patch(
+        "datadog_sync.utils.state.log.info"
+    ) as timing, patch(
+        "builtins.open", wraps=open
+    ) as file_io:
+        cfg = build_config(
+            Command.SYNC,
+            resources=resource_type,
+            resource_per_file=True,
+            minimize_reads=True,
+            filter=("Type=synthetics_tests;Name=public_id;Value=abc-def-ghi;Operator=ExactMatch",),
+            id_file=str(payload),
+            source_resources_path=src,
+            destination_resources_path=dst,
+            cleanup="false",
+        )
+        assert cfg.state._exact_ids == {resource_type: [state_key]}
+        assert cfg.state._resource_types is None
+        assert cfg.state.source[resource_type] == {state_key: data.source[resource_type][state_key]}
+        assert cfg.state.destination[resource_type] == {state_key: data.destination[resource_type][state_key]}
+        assert any("phase=load_state" in c.args[0] and c.args[2] == "id_targeted" for c in timing.call_args_list)
+        cfg.state.dump_state()
+
+    single.assert_called_once_with(resource_type, state_key)
+    put.assert_called_once_with(Origin.ALL, cfg.state._data)
+    expected = {f"{base}/{resource_type}.{state_key}.json" for base in (src, dst)}
+    if storage_type == "local":
+        assert {c.args[0] for c in file_io.call_args_list if len(c.args) > 1 and "w" in c.args[1]} == expected
+    else:
+        assert {c.args[0] for c in backend.bucket.blob.call_args_list} == expected
+        for key, blob in blobs.items():
+            assert blob.download_as_text.call_count == (1 if key in expected else 0)
+            assert blob.upload_from_string.call_count == (1 if key in expected else 0)
+        backend.bucket.list_blobs.assert_not_called()
+
+
+def test_synthetics_tests_public_id_filter_without_id_file_keeps_type_scoped_load(tmp_path):
+    from datadog_sync.constants import Command, Origin
+    from datadog_sync.utils.configuration import build_config
+    from datadog_sync.utils.storage._base_storage import StorageData
+    from datadog_sync.utils.storage.local_file import LocalFile
+
+    resource_type = "synthetics_tests"
+    data = StorageData()
+    for key in ("abc-def-ghi#123", "jkl-mno-pqr#456"):
+        data.source[resource_type][key] = {"public_id": key.split("#")[0]}
+        data.destination[resource_type][key] = {"public_id": "dst-abc-def"}
+    backend = LocalFile(str(tmp_path / "source"), str(tmp_path / "destination"), resource_per_file=True)
+    backend.put(Origin.ALL, data)
+
+    with patch("datadog_sync.utils.state.build_storage_backend", return_value=backend), patch.object(
+        backend, "get", wraps=backend.get
+    ) as bulk, patch.object(backend, "get_single") as single, patch("datadog_sync.utils.state.log.info") as timing:
+        cfg = build_config(
+            Command.SYNC,
+            resources=resource_type,
+            resource_per_file=True,
+            minimize_reads=True,
+            filter=("Type=synthetics_tests;Name=public_id;Value=abc-def-ghi;Operator=ExactMatch",),
+            cleanup="false",
+        )
+
+    assert cfg.state._exact_ids is None
+    assert cfg.state._resource_types == [resource_type]
+    assert cfg.state.source[resource_type] == data.source[resource_type]
+    assert cfg.state.destination[resource_type] == data.destination[resource_type]
+    bulk.assert_called_once_with(Origin.ALL, resource_types=[resource_type])
+    single.assert_not_called()
+    assert any("phase=load_state" in c.args[0] and c.args[2] == "type_scoped" for c in timing.call_args_list)
 
 
 def test_logs_indexes_api_mapping_reconciles_with_scoped_state(tmp_path):
