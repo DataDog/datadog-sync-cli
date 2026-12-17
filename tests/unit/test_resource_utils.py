@@ -7,7 +7,27 @@ import pytest
 from unittest.mock import MagicMock, call
 
 from datadog_sync import models
-from datadog_sync.utils.resource_utils import find_attr, ResourceConnectionError
+from datadog_sync.utils.base_resource import ResourceConfig
+from datadog_sync.utils.resource_utils import find_attr, prep_resource, ResourceConnectionError
+
+
+@pytest.mark.parametrize("attributes", [None, "unexpected", ["unexpected"], 42])
+def test_prep_resource_included_attributes_preserves_non_dict(attributes):
+    config = ResourceConfig(base_path="/test", included_attributes={"attributes": ["name"]})
+    resource = {"attributes": attributes}
+
+    prep_resource(config, resource)
+
+    assert resource == {"attributes": attributes}
+
+
+def test_prep_resource_included_attributes_does_not_add_missing_key():
+    config = ResourceConfig(base_path="/test", included_attributes={"attributes": ["name"]})
+    resource = {"type": "test"}
+
+    prep_resource(config, resource)
+
+    assert resource == {"type": "test"}
 
 
 def test_resource_connection_error_empty_binding_risk_defaults_false():

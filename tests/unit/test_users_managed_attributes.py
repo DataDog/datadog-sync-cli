@@ -46,6 +46,7 @@ def test_apply_users_ignores_unknown_attributes_but_updates_managed_changes(
         mixed_case_user["attributes"]["email"] = "User@Example.COM"
     if change:
         source["attributes"][change[0]] = change[1]
+    source["attributes"]["title"] = "Engineer"
     original_source = deepcopy(source)
     original_destination = deepcopy(destination)
     model = Users(mock_config)
@@ -105,10 +106,18 @@ def test_prep_other_resource_preserves_unknown_attributes():
 
 
 @pytest.mark.parametrize("service_account", [False, True])
-def test_create_users_preserves_email_case(mock_config, service_account):
+@pytest.mark.parametrize("name, disabled", [("User", False), ("Updated", False), ("User", True)])
+def test_create_users_preserves_email_case_and_managed_payload(mock_config, service_account, name, disabled):
     resource = _user("source-id")
     resource["attributes"].update(
-        {"email": "User@Example.COM", "handle": "User@Example.COM", "service_account": service_account}
+        {
+            "name": name,
+            "email": "User@Example.COM",
+            "disabled": disabled,
+            "handle": "User@Example.COM",
+            "service_account": service_account,
+            "title": "Engineer",
+        }
     )
     model = Users(mock_config)
     mock_config.destination_client.post = AsyncMock(return_value={"data": _user("destination-id")})
@@ -116,7 +125,7 @@ def test_create_users_preserves_email_case(mock_config, service_account):
 
     asyncio.run(model.create_resource("source-id", resource))
 
-    expected_attributes = {"name": "User", "email": "User@Example.COM"}
+    expected_attributes = {"name": name, "email": "User@Example.COM"}
     if service_account:
         expected_attributes["service_account"] = True
     mock_config.destination_client.post.assert_awaited_once_with(

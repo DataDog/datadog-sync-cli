@@ -260,9 +260,10 @@ def prep_resource(resource_config, resource):
     if resource_config.included_attributes:
         for key, included in resource_config.included_attributes.items():
             attributes = resource.get(key, {})
-            for attribute in list(attributes):
-                if attribute not in included:
-                    attributes.pop(attribute)
+            if isinstance(attributes, dict):
+                for attribute in list(attributes):
+                    if attribute not in included:
+                        attributes.pop(attribute)
     remove_non_nullable_attributes(resource_config, resource)
     remove_non_nullable_list_vals(resource_config, resource)
 
