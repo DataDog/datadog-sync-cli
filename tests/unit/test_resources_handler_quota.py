@@ -47,6 +47,12 @@ def _add(config, resource_type, _id):
     config.state.source[resource_type][_id] = {"id": _id, "value": "new"}
 
 
+@pytest.mark.parametrize("length", [20, 200, 250])
+def test_quota_reached_skip_includes_trimmed_refusal(length):
+    refusal = Exception("x" * length)
+    assert str(QuotaReachedSkip(refusal)) == f"not attempted: destination quota reached ({'x' * min(length, 200)})"
+
+
 def test_first_quota_refusal_fails_remaining_creates_only(mock_config):
     handler = _handler(mock_config)
     mock_config.destination_client.post.side_effect = [_error(), None]
@@ -74,7 +80,7 @@ def test_first_quota_refusal_fails_remaining_creates_only(mock_config):
     assert failures[0].kwargs["reason"] == "HTTP 400"
     for failure in failures[1:]:
         assert failure.kwargs == {
-            "reason": "not attempted: destination quota reached",
+            "reason": f"not attempted: destination quota reached (400 error - {MAPPING_LIMIT})",
             "failure_class": "destination_quota_reached",
         }
     summaries = [
@@ -202,11 +208,13 @@ def test_apply_authn_mappings_create_quota_and_summary_after_persisting_state(mo
     for error in errors[1:]:
         assert isinstance(error, QuotaReachedSkip)
         assert error.__cause__ is refusal
-        assert str(error) == "not attempted: destination quota reached"
+        assert str(error) == f"not attempted: destination quota reached ({refusal})"
     failures = [call for call in handler._emit.call_args_list if call.args[3] == "failure"]
     assert [call.args[1] for call in failures] == ["first", "second", "third"]
     assert failures[0].kwargs["reason"] == "HTTP 400"
-    assert all(call.kwargs["reason"] == "not attempted: destination quota reached" for call in failures[1:])
+    assert all(
+        call.kwargs["reason"] == f"not attempted: destination quota reached ({refusal})" for call in failures[1:]
+    )
     mock_config.state.dump_state.assert_called_once()
     summaries = [
         call

@@ -624,7 +624,7 @@ class ResourcesHandler:
                 self.config.logger.debug(f"Running create for {resource_type} with id: {_id}")
                 if resource_type in self._quota_errors:
                     self._quota_unattempted[resource_type] += 1
-                    raise QuotaReachedSkip() from self._quota_errors[resource_type]
+                    raise QuotaReachedSkip(self._quota_errors[resource_type]) from self._quota_errors[resource_type]
                 try:
                     await r_class._create_resource(_id, resource)
                 except CustomClientHTTPError as error:
