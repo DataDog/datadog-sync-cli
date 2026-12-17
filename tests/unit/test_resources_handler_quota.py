@@ -45,6 +45,24 @@ def _add(config, resource_type, _id):
     config.state.source[resource_type][_id] = {"id": _id, "value": "new"}
 
 
+def test_quota_state_without_init_is_cached_per_handler(mock_config):
+    handler = object.__new__(ResourcesHandler)
+    other = ResourcesHandler(mock_config)
+    another = object.__new__(ResourcesHandler)
+
+    assert handler._quota_errors == {}
+    assert handler._quota_unattempted == {}
+    error = _error()
+    handler._quota_errors["authn_mappings"] = error
+    handler._quota_unattempted["authn_mappings"] += 1
+
+    assert handler._quota_errors == {"authn_mappings": error}
+    assert handler._quota_unattempted["authn_mappings"] == 1
+    for untouched in (other, another):
+        assert untouched._quota_errors == {}
+        assert untouched._quota_unattempted == {}
+
+
 def test_first_quota_refusal_fails_remaining_creates_only(mock_config):
     handler = _handler(mock_config)
     mock_config.destination_client.post.side_effect = [_error(), None]

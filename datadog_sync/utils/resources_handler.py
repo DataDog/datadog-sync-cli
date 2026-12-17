@@ -11,6 +11,7 @@ import time
 from asyncio import Semaphore
 from collections import Counter, defaultdict
 from copy import deepcopy
+from functools import cached_property
 from time import sleep
 from typing import Dict, TYPE_CHECKING, List, Optional, Set, Tuple
 
@@ -213,8 +214,14 @@ class ResourcesHandler:
         self._import_transient_failures_by_type: Dict[str, int] = defaultdict(int)
         self.outcome_counts: Counter = Counter()
         self._role_mapping_error: Optional[Exception] = None
-        self._quota_errors: Dict[str, CustomClientHTTPError] = {}
-        self._quota_unattempted: Counter = Counter()
+
+    @cached_property
+    def _quota_errors(self) -> Dict[str, CustomClientHTTPError]:
+        return {}
+
+    @cached_property
+    def _quota_unattempted(self) -> Counter:
+        return Counter()
 
     @staticmethod
     def _sanitize_reason(err: Exception) -> Tuple[str, str]:
