@@ -372,6 +372,8 @@ def _parse_id_file(id_file_arg: Optional[str], logger) -> Optional[Dict[str, Lis
             raise click.UsageError(f"--id-file: value for {k!r} must be non-empty list")
         if not all(isinstance(x, str) for x in v):
             raise click.UsageError(f"--id-file: all IDs for {k!r} must be strings")
+        if k == "synthetics_tests" and any("#" not in x for x in v):
+            raise click.UsageError("--id-file: synthetics_tests IDs must use the '<public_id>#<monitor_id>' form")
     return data
 
 
