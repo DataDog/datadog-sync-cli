@@ -26,6 +26,7 @@ from datadog_sync.utils.resource_utils import (
     FAILURE_CLASS_DESTINATION_LIST_UNAVAILABLE,
     FilteredResource,
     ResourceConnectionError,
+    QuotaReachedSkip,
     SkipResource,
     check_diff,
     create_global_downtime,
@@ -48,6 +49,19 @@ _timing_log = logging.getLogger(LOGGER_NAME)
 # journald default: 48KB, Datadog agent: 256KB) don't silently truncate.
 # 50 UUIDs * ~40 chars = ~2KB, well under every common cap.
 _SUMMARY_ID_CHUNK = 50
+
+# Only organization-wide create limits: archive creates may adopt existing items,
+# while retention and role-assignment limits can be item-specific.
+_DESTINATION_QUOTA_PATTERNS = {"authn_mappings": (r"at most \d+ mappings",)}
+
+
+def _destination_quota_reason(resource_type: str, error: Exception) -> Optional[str]:
+    if isinstance(error, CustomClientHTTPError) and error.status_code in (400, 403):
+        for pattern in _DESTINATION_QUOTA_PATTERNS.get(resource_type, ()):
+            match = re.search(pattern, error.response_body or "", re.IGNORECASE)
+            if match:
+                return match.group().lower()
+    return None
 
 
 def _emit_apply_summary(logger, counter) -> None:
@@ -203,6 +217,8 @@ class ResourcesHandler:
         self._import_transient_failures_by_type: Dict[str, int] = defaultdict(int)
         self.outcome_counts: Counter = Counter()
         self._role_mapping_error: Optional[Exception] = None
+        self._quota_errors: Dict[str, CustomClientHTTPError] = {}
+        self._quota_unattempted: Counter = Counter()
 
     @staticmethod
     def _sanitize_reason(err: Exception) -> Tuple[str, str]:
@@ -238,6 +254,8 @@ class ResourcesHandler:
 
         if isinstance(err, DestinationListUnavailable):
             return str(err), FAILURE_CLASS_DESTINATION_LIST_UNAVAILABLE
+        if isinstance(err, QuotaReachedSkip):
+            return str(err), "destination_quota_reached"
         if isinstance(err, SkipResource):
             return err.outcome_reason or type(err).__name__, err.failure_class or "unknown"
         if isinstance(err, CustomClientHTTPError):
@@ -355,6 +373,8 @@ class ResourcesHandler:
                     self.config.logger.info("finished deleting resources")
 
     async def apply_resources(self) -> Tuple[int, int]:
+        self._quota_errors.clear()
+        self._quota_unattempted.clear()
         # Build dependency graph and missing resources
         self._dependency_graph, missing, filtered_count = self.get_dependency_graph()
 
@@ -481,9 +501,19 @@ class ResourcesHandler:
         # common log-shipper truncation thresholds (~8-16KB) while remaining
         # greppable via "sync summary:" plus an id substring.
         try:
+            self._emit_quota_summary()
             _emit_apply_summary(self.config.logger, self.worker.counter)
         except Exception as e:
             self.config.logger.warning("sync summary emission failed: %s. State was already persisted.", e)
+
+    def _emit_quota_summary(self) -> None:
+        for resource_type, error in self._quota_errors.items():
+            self.config.logger.error(
+                "%s: destination quota reached (%s); %d remaining creates not attempted",
+                resource_type,
+                _destination_quota_reason(resource_type, error),
+                self._quota_unattempted[resource_type],
+            )
 
     def _maybe_refresh_destination_state(self, resource_types) -> None:
         """Optional refresh of state.destination before workers dispatch.
@@ -600,7 +630,15 @@ class ResourcesHandler:
                 self._emit(resource_type, _id, "sync", "success", "update")
             else:
                 self.config.logger.debug(f"Running create for {resource_type} with id: {_id}")
-                await r_class._create_resource(_id, resource)
+                if resource_type in self._quota_errors:
+                    self._quota_unattempted[resource_type] += 1
+                    raise QuotaReachedSkip(self._quota_errors[resource_type]) from self._quota_errors[resource_type]
+                try:
+                    await r_class._create_resource(_id, resource)
+                except CustomClientHTTPError as error:
+                    if _destination_quota_reason(resource_type, error):
+                        self._quota_errors.setdefault(resource_type, error)
+                    raise
                 if empty_binding_escalation:
                     self.worker.counter.record_empty_binding_escalation(resource_type=resource_type, _id=_id)
                 await r_class._send_action_metrics(
