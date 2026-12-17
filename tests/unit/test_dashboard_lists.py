@@ -6,7 +6,7 @@
 import asyncio
 import copy
 from collections import defaultdict
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 
@@ -14,6 +14,7 @@ from datadog_sync.model.dashboard_lists import DashboardLists
 from datadog_sync.utils.resource_utils import (
     CustomClientHTTPError,
     ResourceConnectionError,
+    check_diff,
 )
 
 
@@ -33,54 +34,6 @@ class _SignatureCheckedLogger:
 
     def info(self, msg: str, *arg, _id: str = "", resource_type: str = "") -> None:
         self.info_calls.append({"msg": msg, "args": arg, "_id": _id, "resource_type": resource_type})
-
-
-def test_pre_resource_action_hook_drops_integration_dashboards_before_apply():
-    dashboard_lists = _make_dashboard_lists()
-    dashboard_lists.config.state.destination["dashboards"]["dash-src"] = {"id": "dash-dst"}
-    resource = {
-        "id": 510887,
-        "dashboards": [
-            {"id": "dash-src", "type": "custom_timeboard"},
-            {"id": "62", "type": "integration_timeboard"},
-            {"id": "30516", "type": "integration_timeboard"},
-        ],
-    }
-
-    asyncio.run(dashboard_lists.pre_resource_action_hook("510887", resource))
-    dashboard_lists.connect_resources("510887", resource)
-
-    assert resource["dashboards"] == [
-        {"id": "dash-dst", "type": "custom_timeboard"},
-    ]
-
-
-def test_drop_non_portable_dashboards_uses_supported_logger_kwargs():
-    dashboard_lists = _make_dashboard_lists()
-    logger = _SignatureCheckedLogger()
-    dashboard_lists.config.logger = logger
-    resource = {
-        "id": 510887,
-        "dashboards": [
-            {"id": "dash-src", "type": "custom_timeboard"},
-            {"id": "62", "type": "integration_timeboard"},
-            {"id": "30516", "type": "integration_timeboard"},
-        ],
-    }
-
-    asyncio.run(dashboard_lists.pre_resource_action_hook("510887", resource))
-
-    assert resource["dashboards"] == [{"id": "dash-src", "type": "custom_timeboard"}]
-    assert logger.info_calls == [
-        {
-            "msg": "dropping non-portable (integration/host) dashboards from dashboard list before sync; "
-            "their IDs are not portable across orgs; "
-            "dropped_dashboard_ids=30516,62",
-            "args": (),
-            "_id": "510887",
-            "resource_type": "dashboard_lists",
-        }
-    ]
 
 
 def test_connect_resources_ignores_unmapped_integration_dashboards():
@@ -136,51 +89,6 @@ def test_connect_resources_still_fails_missing_custom_dashboards():
         dashboard_lists.connect_resources("510887", resource)
 
 
-def test_update_dash_list_items_drops_integration_dashboards_from_payload():
-    dashboard_lists = _make_dashboard_lists()
-    dashboard_lists.config.state.destination["dashboards"]["dash-src"] = {"id": "dash-dst"}
-    dashboard_lists.config.destination_client.put = AsyncMock(
-        return_value={"dashboards": [{"id": "dash-dst", "type": "custom_timeboard"}]}
-    )
-    dashboard_list = {}
-
-    asyncio.run(
-        dashboard_lists.update_dash_list_items(
-            "dst-list",
-            [
-                {"id": "dash-dst", "type": "custom_timeboard"},
-                {"id": "30516", "type": "integration_timeboard"},
-            ],
-            dashboard_list,
-        )
-    )
-
-    dashboard_lists.config.destination_client.put.assert_awaited_once_with(
-        dashboard_lists.dash_list_items_path.format("dst-list"),
-        {"dashboards": [{"id": "dash-dst", "type": "custom_timeboard"}]},
-    )
-    assert dashboard_list == {"dashboards": [{"id": "dash-dst", "type": "custom_timeboard"}]}
-
-
-def test_pre_resource_action_hook_drops_host_dashboards_before_apply():
-    dashboard_lists = _make_dashboard_lists()
-    dashboard_lists.config.state.destination["dashboards"]["dash-src"] = {"id": "dash-dst"}
-    resource = {
-        "id": 510887,
-        "dashboards": [
-            {"id": "dash-src", "type": "custom_timeboard"},
-            {"id": "123456789", "type": "host_timeboard"},
-        ],
-    }
-
-    asyncio.run(dashboard_lists.pre_resource_action_hook("510887", resource))
-    dashboard_lists.connect_resources("510887", resource)
-
-    assert resource["dashboards"] == [
-        {"id": "dash-dst", "type": "custom_timeboard"},
-    ]
-
-
 def test_connect_resources_ignores_unmapped_host_dashboards():
     dashboard_lists = _make_dashboard_lists()
     dashboard_lists.config.state.destination["dashboards"]["dash-src"] = {"id": "dash-dst"}
@@ -211,54 +119,6 @@ def test_extract_source_ids_ignores_host_dashboards():
         )
         is None
     )
-
-
-def test_update_dash_list_items_drops_host_dashboards_from_payload():
-    dashboard_lists = _make_dashboard_lists()
-    dashboard_lists.config.state.destination["dashboards"]["dash-src"] = {"id": "dash-dst"}
-    dashboard_lists.config.destination_client.put = AsyncMock(
-        return_value={"dashboards": [{"id": "dash-dst", "type": "custom_timeboard"}]}
-    )
-    dashboard_list = {}
-
-    asyncio.run(
-        dashboard_lists.update_dash_list_items(
-            "dst-list",
-            [
-                {"id": "dash-dst", "type": "custom_timeboard"},
-                {"id": "123456789", "type": "host_timeboard"},
-            ],
-            dashboard_list,
-        )
-    )
-
-    dashboard_lists.config.destination_client.put.assert_awaited_once_with(
-        dashboard_lists.dash_list_items_path.format("dst-list"),
-        {"dashboards": [{"id": "dash-dst", "type": "custom_timeboard"}]},
-    )
-    assert dashboard_list == {"dashboards": [{"id": "dash-dst", "type": "custom_timeboard"}]}
-
-
-def test_pre_resource_action_hook_mixed_list_keeps_only_custom_dashboards():
-    dashboard_lists = _make_dashboard_lists()
-    logger = _SignatureCheckedLogger()
-    dashboard_lists.config.logger = logger
-    dashboard_lists.config.state.destination["dashboards"]["dash-src"] = {"id": "dash-dst"}
-    resource = {
-        "id": 510887,
-        "dashboards": [
-            {"id": "dash-src", "type": "custom_timeboard"},
-            {"id": "62", "type": "integration_screenboard"},
-            {"id": "123456789", "type": "host_timeboard"},
-        ],
-    }
-
-    asyncio.run(dashboard_lists.pre_resource_action_hook("510887", resource))
-    dashboard_lists.connect_resources("510887", resource)
-
-    assert resource["dashboards"] == [{"id": "dash-dst", "type": "custom_timeboard"}]
-    assert len(logger.info_calls) == 1
-    assert logger.info_calls[0]["msg"].endswith("dropped_dashboard_ids=123456789,62")
 
 
 def _http_error(status: int) -> CustomClientHTTPError:
@@ -508,3 +368,105 @@ class TestDashboardListsUpdateMissingList:
 
         client.post.assert_not_awaited()
         assert dashboard_lists.config.state.destination["dashboard_lists"]["42"]["id"] == 111
+
+
+@pytest.mark.parametrize("builtin_type", ["integration_timeboard", "integration_screenboard", "host_timeboard"])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_builtin_members_accepted_and_visible_to_diff(builtin_type, mixed):
+    dashboard_lists = _make_dashboard_lists()
+    dashboard_lists.config.state.destination["dashboards"]["dash-src"] = {"id": "dash-dst"}
+    builtin = {"id": "256", "type": builtin_type}
+    custom = [{"id": "dash-dst", "type": "custom_timeboard"}] if mixed else []
+    source_custom = [{"id": "dash-src", "type": "custom_timeboard"}] if mixed else []
+    resource = {"name": "my-list", "dashboards": source_custom + [builtin]}
+    destination = {"id": 900, "name": "my-list", "dashboards": custom}
+    dashboard_lists.config.state.destination["dashboard_lists"]["42"] = destination
+    client = dashboard_lists.config.destination_client
+    client.put = AsyncMock(
+        side_effect=[
+            {"id": 900, "name": "my-list", "dashboards": None},
+            {"dashboards": custom + [builtin]},
+        ]
+    )
+
+    asyncio.run(dashboard_lists.pre_resource_action_hook("42", resource))
+    dashboard_lists.connect_resources("42", resource)
+    assert resource["dashboards"] == custom + [builtin]
+    assert check_diff(dashboard_lists.resource_config, destination, resource)
+    asyncio.run(dashboard_lists._update_resource("42", resource))
+
+    client.put.assert_has_awaits(
+        [
+            call("/api/v1/dashboard/lists/manual/900", {"name": "my-list"}),
+            call(dashboard_lists.dash_list_items_path.format(900), {"dashboards": custom + [builtin]}),
+        ]
+    )
+    assert destination["dashboards"] == custom + [builtin]
+    dashboard_lists.config.logger.warning.assert_not_called()
+
+
+@pytest.mark.parametrize("status", [400, 403, 404, 429, 499])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_builtin_members_rejected_retry_once_without_builtins(status, mixed):
+    dashboard_lists = _make_dashboard_lists()
+    logger = _WarningCapturingLogger()
+    dashboard_lists.config.logger = logger
+    dashboard_lists.config.state.destination["dashboards"]["dash-src"] = {"id": "dash-dst"}
+    custom = [{"id": "dash-dst", "type": "custom_timeboard"}] if mixed else []
+    builtins = [{"id": "256", "type": "integration_timeboard"}, {"id": "123", "type": "host_timeboard"}]
+    members = custom + builtins
+    client = dashboard_lists.config.destination_client
+    client.put = AsyncMock(side_effect=[_http_error(status), {"dashboards": custom}])
+    destination = {"id": 900, "dashboards": []}
+
+    asyncio.run(dashboard_lists.update_dash_list_items("900", members, destination))
+
+    assert client.put.await_args_list == [
+        call(dashboard_lists.dash_list_items_path.format("900"), {"dashboards": members}),
+        call(dashboard_lists.dash_list_items_path.format("900"), {"dashboards": custom}),
+    ]
+    assert destination["dashboards"] == custom
+    assert members == custom + builtins
+    assert len(logger.warning_calls) == 1
+    assert logger.warning_calls[0]["msg"].endswith("dropped_dashboard_ids=123,256")
+    assert logger.warning_calls[0]["_id"] == "900"
+    assert logger.warning_calls[0]["resource_type"] == "dashboard_lists"
+
+
+def test_builtin_members_fallback_failure_propagates_without_changing_state():
+    dashboard_lists = _make_dashboard_lists()
+    client = dashboard_lists.config.destination_client
+    client.put = AsyncMock(side_effect=[_http_error(404), _http_error(403)])
+    destination = {"dashboards": [{"id": "old", "type": "custom_timeboard"}]}
+    before = copy.deepcopy(destination)
+
+    with pytest.raises(CustomClientHTTPError) as exc:
+        asyncio.run(
+            dashboard_lists.update_dash_list_items("900", [{"id": "256", "type": "integration_timeboard"}], destination)
+        )
+
+    assert exc.value.status_code == 403
+    assert client.put.await_count == 2
+    assert destination == before
+
+
+@pytest.mark.parametrize("status", [302, 500, 503])
+def test_builtin_members_non_4xx_does_not_fallback(status):
+    dashboard_lists = _make_dashboard_lists()
+    client = dashboard_lists.config.destination_client
+    client.put = AsyncMock(side_effect=_http_error(status))
+    with pytest.raises(CustomClientHTTPError):
+        asyncio.run(dashboard_lists.update_dash_list_items("900", [{"id": "256", "type": "integration_timeboard"}], {}))
+    client.put.assert_awaited_once()
+    dashboard_lists.config.logger.warning.assert_not_called()
+
+
+def test_custom_members_4xx_does_not_retry():
+    dashboard_lists = _make_dashboard_lists()
+    dashboard_lists.config.state.destination["dashboards"]["dash-src"] = {"id": "dash-dst"}
+    client = dashboard_lists.config.destination_client
+    client.put = AsyncMock(side_effect=_http_error(404))
+    with pytest.raises(CustomClientHTTPError):
+        asyncio.run(dashboard_lists.update_dash_list_items("900", [{"id": "dash-dst", "type": "custom_timeboard"}], {}))
+    client.put.assert_awaited_once()
+    dashboard_lists.config.logger.warning.assert_not_called()

@@ -209,6 +209,10 @@ Available URL's for the source and destination API URLs are:
 
 For all available regions, see [Getting Started with Datadog Sites](https://docs.datadoghq.com/getting_started/site/).
 
+#### Dashboard list members
+
+Dashboard lists retain built-in (`integration_*` and `host_*`) dashboard members when the destination accepts them. If the membership PUT returns a 4xx, sync retries once without built-in members and logs a warning listing their IDs. The saved state reflects the destination response. If built-ins remain absent, each subsequent run attempts them again: one full membership PUT call and at most one fallback PUT call per differing list, in addition to the list metadata update (normal HTTP-client retries still apply). Custom dashboards still use destination ID mapping.
+
 #### Filtering
 
 Filtering is done on two levels, at top resources level and per individual resource level using `--resources` and `--filter` respectively.
