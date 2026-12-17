@@ -31,6 +31,7 @@ FAILURE_CLASS_DESTINATION_LIST_UNAVAILABLE = "destination_list_unavailable"
 FAILURE_CLASS_DESTINATION_METRIC_MISSING = "destination_metric_missing"
 FAILURE_CLASS_INTEGRATION_PIPELINE_BOOTSTRAP_REQUIRED = "integration_pipeline_bootstrap_required"
 FAILURE_CLASS_STALE_DEPENDENCY = "stale_dependency"
+FAILURE_CLASS_SECRET_VALUE_UNAVAILABLE = "secret_value_unavailable"
 
 
 # aiohttp timeout family — both have empty ``str()``.
@@ -109,6 +110,11 @@ class CustomClientHTTPError(Exception):
         super().__init__(f"{response.status} {response.message} - {message}")
         self.status_code = response.status
         self.response_body = message
+
+
+class SecretValueUnavailable(Exception):
+    def __init__(self):
+        super().__init__("secret value unavailable: clear value could not be read from source")
 
 
 class DestinationListUnavailable(Exception):

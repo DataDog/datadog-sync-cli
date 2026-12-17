@@ -24,8 +24,10 @@ from datadog_sync.utils.resource_utils import (
     CustomClientHTTPError,
     DestinationListUnavailable,
     FAILURE_CLASS_DESTINATION_LIST_UNAVAILABLE,
+    FAILURE_CLASS_SECRET_VALUE_UNAVAILABLE,
     FilteredResource,
     ResourceConnectionError,
+    SecretValueUnavailable,
     SkipResource,
     check_diff,
     create_global_downtime,
@@ -236,6 +238,8 @@ class ResourcesHandler:
         """
         import aiohttp
 
+        if isinstance(err, SecretValueUnavailable):
+            return str(err), FAILURE_CLASS_SECRET_VALUE_UNAVAILABLE
         if isinstance(err, DestinationListUnavailable):
             return str(err), FAILURE_CLASS_DESTINATION_LIST_UNAVAILABLE
         if isinstance(err, SkipResource):
