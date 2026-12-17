@@ -12,7 +12,11 @@ import pytest
 from datadog_sync.constants import Status
 from datadog_sync.model.synthetics_global_variables import SyntheticsGlobalVariables
 from datadog_sync.utils.base_resource import ResourceConnectionResult
-from datadog_sync.utils.resource_utils import CustomClientHTTPError, SecretValueUnavailable
+from datadog_sync.utils.resource_utils import (
+    FAILURE_CLASS_SECRET_VALUE_UNAVAILABLE,
+    CustomClientHTTPError,
+    SecretValueUnavailable,
+)
 from datadog_sync.utils.resources_handler import ResourcesHandler
 
 
@@ -70,7 +74,7 @@ def test_unreadable_secret_fails_every_run(mock_config, mode, unreadable):
         assert handler._emit.call_args.args == (RESOURCE_TYPE, "src", "sync", "failure")
         assert handler._emit.call_args.kwargs["reason"] == REASON
         assert model._send_action_metrics.call_args.args[-1] == Status.FAILURE.value
-        assert handler._emit.call_args.kwargs["failure_class"] == "secret_value_unavailable"
+        assert handler._emit.call_args.kwargs["failure_class"] == FAILURE_CLASS_SECRET_VALUE_UNAVAILABLE
 
     mock_config.destination_client.put.assert_not_awaited()
     if mode == "create":
@@ -138,3 +142,77 @@ def test_non_secure_missing_value_preserves_placeholder_fallback(mock_config):
     handler.worker.counter.increment_failure.assert_not_called()
     handler.worker.counter.increment_success.assert_called_once()
     assert mock_config.destination_client.post.call_args.args[1]["value"]["value"] == "SECRET"
+
+
+@pytest.mark.parametrize("failed_repair", [False, True])
+def test_created_placeholder_is_repaired_once_when_secret_becomes_readable(mock_config, failed_repair):
+    model, handler, source, destination = _setup(mock_config, "create")
+    mock_config.source_client.get = AsyncMock(return_value={})
+
+    asyncio.run(handler._apply_resource_cb([RESOURCE_TYPE, "src"]))
+
+    saved = mock_config.state.destination[RESOURCE_TYPE]["src"]
+    assert saved["_secret_value_placeholder"] is True
+    assert "value" not in saved["value"]
+    mock_config.source_client.get = AsyncMock(return_value={"value": {"value": "EXAMPLE_REPAIRED_SECRET"}})
+    if failed_repair:
+        mock_config.destination_client.put.side_effect = CustomClientHTTPError(
+            MagicMock(status=500, message="error"), "private response"
+        )
+        asyncio.run(handler._apply_resource_cb([RESOURCE_TYPE, "src"]))
+        assert saved["_secret_value_placeholder"] is True
+        mock_config.destination_client.put.side_effect = None
+        mock_config.destination_client.put.reset_mock()
+
+    asyncio.run(handler._apply_resource_cb([RESOURCE_TYPE, "src"]))
+
+    mock_config.destination_client.put.assert_awaited_once()
+    payload = mock_config.destination_client.put.call_args.args[1]
+    assert payload["value"]["value"] == "EXAMPLE_REPAIRED_SECRET"
+    assert "_secret_value_placeholder" not in payload
+    assert "_secret_value_placeholder" not in saved
+    assert saved == destination
+    assert mock_config.state.source[RESOURCE_TYPE]["src"] == source
+    assert "EXAMPLE_REPAIRED_SECRET" not in str(mock_config.state.destination)
+    assert "EXAMPLE_REPAIRED_SECRET" not in str(mock_config.logger.mock_calls)
+
+    asyncio.run(handler._apply_resource_cb([RESOURCE_TYPE, "src"]))
+
+    mock_config.destination_client.post.assert_awaited_once()
+    mock_config.destination_client.put.assert_awaited_once()
+    handler.worker.counter.increment_skipped.assert_called_once()
+
+
+@pytest.mark.parametrize("mode", ["create", "update", "unchanged", "mapped"])
+def test_fido_does_not_fetch_or_report_unused_secret(mock_config, mode):
+    model, handler, source, destination = _setup(mock_config, mode)
+    mock_config.state.source[RESOURCE_TYPE]["src"]["is_fido"] = True
+    if mode in ("update", "unchanged"):
+        mock_config.state.destination[RESOURCE_TYPE]["src"]["is_fido"] = True
+    mock_config.source_client.get = AsyncMock(return_value={})
+
+    asyncio.run(handler._apply_resource_cb([RESOURCE_TYPE, "src"]))
+
+    mock_config.source_client.get.assert_not_awaited()
+    handler.worker.counter.increment_failure.assert_not_called()
+    if mode == "unchanged":
+        handler.worker.counter.increment_skipped.assert_called_once()
+    else:
+        handler.worker.counter.increment_success.assert_called_once()
+        client = mock_config.destination_client
+        write = client.post if mode == "create" else client.put
+        write.assert_awaited_once()
+        assert "value" not in write.call_args.args[1]
+
+
+def test_secure_value_already_readable_does_not_fetch_clear_endpoint(mock_config):
+    model, handler, source, destination = _setup(mock_config, "update")
+    mock_config.state.source[RESOURCE_TYPE]["src"]["value"]["value"] = "clear value"
+    mock_config.source_client.get = AsyncMock(return_value={})
+
+    asyncio.run(handler._apply_resource_cb([RESOURCE_TYPE, "src"]))
+
+    mock_config.source_client.get.assert_not_awaited()
+    handler.worker.counter.increment_failure.assert_not_called()
+    assert mock_config.destination_client.put.call_args.args[1]["value"]["value"] == "clear value"
+    assert "clear value" not in str(mock_config.state.destination)

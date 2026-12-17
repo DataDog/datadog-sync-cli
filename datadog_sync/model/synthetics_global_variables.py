@@ -67,6 +67,9 @@ class SyntheticsGlobalVariables(BaseResource):
         """Fetch the clear (unobfuscated) secret value from the source and inject it
         into the resource dict. The value is only held in memory and never persisted
         to state files."""
+        if resource.get("is_fido"):
+            resource.pop("value", None)
+            return
         if "value" not in resource.get("value", {}):
             try:
                 clear = await self.config.source_client.get(self.resource_config.base_path + f"/{_id}/clear")
@@ -98,14 +101,12 @@ class SyntheticsGlobalVariables(BaseResource):
             secret_error = error
             resource.setdefault("value", {})["value"] = "SECRET"
 
-        if "is_fido" in resource and resource["is_fido"]:
-            resource.pop("value")
-
         resp = await destination_client.post(self.resource_config.base_path, resource)
         self._strip_secret_value(resp)
 
         if secret_error is not None:
-            # Keep the mapping so dependent tests can connect, but never count this as success.
+            # Keep the dependency mapping; the destination-only marker forces a diff until repaired.
+            resp["_secret_value_placeholder"] = True
             self.config.state.destination[self.resource_type][_id] = resp
             raise secret_error
 
@@ -124,6 +125,7 @@ class SyntheticsGlobalVariables(BaseResource):
 
         r = self.config.state.destination[self.resource_type][_id]
         r.update(resp)
+        r.pop("_secret_value_placeholder", None)
 
         return _id, r
 
