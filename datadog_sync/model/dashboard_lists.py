@@ -170,7 +170,7 @@ class DashboardLists(BaseResource):
             if not 400 <= e.status_code < 500 or not dropped:
                 raise
             self.config.logger.warning(
-                "destination rejected dashboard list members; retrying without built-in dashboards; "
+                "the destination rejected the membership update; retrying without built-in dashboards; "
                 f"dropped_dashboard_ids={','.join(dropped)}",
                 resource_type=self.resource_type,
                 _id=_id,

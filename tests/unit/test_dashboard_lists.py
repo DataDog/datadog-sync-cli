@@ -428,7 +428,10 @@ def test_builtin_members_rejected_retry_once_without_builtins(status, mixed):
     assert destination["dashboards"] == custom
     assert members == custom + builtins
     assert len(logger.warning_calls) == 1
-    assert logger.warning_calls[0]["msg"].endswith("dropped_dashboard_ids=123,256")
+    assert logger.warning_calls[0]["msg"] == (
+        "the destination rejected the membership update; retrying without built-in dashboards; "
+        "dropped_dashboard_ids=123,256"
+    )
     assert logger.warning_calls[0]["_id"] == "900"
     assert logger.warning_calls[0]["resource_type"] == "dashboard_lists"
 
