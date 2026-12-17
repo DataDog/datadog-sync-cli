@@ -167,10 +167,19 @@ class DashboardLists(BaseResource):
             dropped = sorted(
                 str(dash.get("id", "")) for dash in payload["dashboards"] if self._is_builtin_dashboard(dash)
             )
-            if not 400 <= e.status_code < 500 or not dropped:
+            if (
+                e.status_code not in (400, 422)
+                or not dropped
+                or any(
+                    str(dash.get("id")) in (e.response_body or "")
+                    for dash in dashboards
+                    if not self._is_builtin_dashboard(dash)
+                )
+            ):
                 raise
             self.config.logger.warning(
-                "the destination rejected the membership update; retrying without built-in dashboards; "
+                f"destination rejected the membership update (HTTP {e.status_code}); "
+                "retrying without built-in dashboards, which may be unsupported there; "
                 f"dropped_dashboard_ids={','.join(dropped)}",
                 resource_type=self.resource_type,
                 _id=_id,

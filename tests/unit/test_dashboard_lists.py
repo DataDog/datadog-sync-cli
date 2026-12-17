@@ -405,7 +405,7 @@ def test_builtin_members_accepted_and_visible_to_diff(builtin_type, mixed):
     dashboard_lists.config.logger.warning.assert_not_called()
 
 
-@pytest.mark.parametrize("status", [400, 403, 404, 429, 499])
+@pytest.mark.parametrize("status", [400, 422])
 @pytest.mark.parametrize("mixed", [False, True])
 def test_builtin_members_rejected_retry_once_without_builtins(status, mixed):
     dashboard_lists = _make_dashboard_lists()
@@ -429,7 +429,8 @@ def test_builtin_members_rejected_retry_once_without_builtins(status, mixed):
     assert members == custom + builtins
     assert len(logger.warning_calls) == 1
     assert logger.warning_calls[0]["msg"] == (
-        "the destination rejected the membership update; retrying without built-in dashboards; "
+        f"destination rejected the membership update (HTTP {status}); retrying without built-in dashboards, "
+        "which may be unsupported there; "
         "dropped_dashboard_ids=123,256"
     )
     assert logger.warning_calls[0]["_id"] == "900"
@@ -439,7 +440,7 @@ def test_builtin_members_rejected_retry_once_without_builtins(status, mixed):
 def test_builtin_members_fallback_failure_propagates_without_changing_state():
     dashboard_lists = _make_dashboard_lists()
     client = dashboard_lists.config.destination_client
-    client.put = AsyncMock(side_effect=[_http_error(404), _http_error(403)])
+    client.put = AsyncMock(side_effect=[_http_error(400), _http_error(403)])
     destination = {"dashboards": [{"id": "old", "type": "custom_timeboard"}]}
     before = copy.deepcopy(destination)
 
@@ -453,8 +454,8 @@ def test_builtin_members_fallback_failure_propagates_without_changing_state():
     assert destination == before
 
 
-@pytest.mark.parametrize("status", [302, 500, 503])
-def test_builtin_members_non_4xx_does_not_fallback(status):
+@pytest.mark.parametrize("status", [302, 403, 404, 408, 429, 499, 500, 503])
+def test_builtin_members_non_content_rejection_does_not_fallback(status):
     dashboard_lists = _make_dashboard_lists()
     client = dashboard_lists.config.destination_client
     client.put = AsyncMock(side_effect=_http_error(status))
@@ -473,3 +474,59 @@ def test_custom_members_4xx_does_not_retry():
         asyncio.run(dashboard_lists.update_dash_list_items("900", [{"id": "dash-dst", "type": "custom_timeboard"}], {}))
     client.put.assert_awaited_once()
     dashboard_lists.config.logger.warning.assert_not_called()
+
+
+@pytest.mark.parametrize("status", [400, 422])
+@pytest.mark.parametrize("custom_id", ["dash-dst", "missing-custom"])
+def test_builtin_members_error_naming_custom_member_does_not_retry(status, custom_id):
+    dashboard_lists = _make_dashboard_lists()
+    dashboard_lists.config.state.destination["dashboards"]["dash-src"] = {"id": "dash-dst"}
+    members = [
+        {"id": "dash-dst", "type": "custom_timeboard"},
+        {"id": "missing-custom", "type": "custom_screenboard"},
+        {"id": "256", "type": "integration_timeboard"},
+    ]
+    error = _http_error(status)
+    error.response_body = f'{{"errors": ["Invalid dashboard {custom_id}"]}}'
+    client = dashboard_lists.config.destination_client
+    client.put = AsyncMock(side_effect=error)
+    destination = {"dashboards": [{"id": "old", "type": "custom_timeboard"}]}
+    before = copy.deepcopy(destination)
+
+    with pytest.raises(CustomClientHTTPError) as exc:
+        asyncio.run(dashboard_lists.update_dash_list_items("900", members, destination))
+
+    assert exc.value is error
+    client.put.assert_awaited_once_with(
+        dashboard_lists.dash_list_items_path.format("900"), {"dashboards": [members[0], members[2]]}
+    )
+    assert destination == before
+    assert dashboard_lists.config.logger.warning.call_count == 1
+    assert "dropped_dashboard_ids=missing-custom" in dashboard_lists.config.logger.warning.call_args.args[0]
+
+
+@pytest.mark.parametrize("status", [None, 400, 422])
+def test_unresolved_custom_with_builtin_members(status):
+    dashboard_lists = _make_dashboard_lists()
+    members = [
+        {"id": "missing-custom", "type": "custom_timeboard"},
+        {"id": "256", "type": "integration_timeboard"},
+    ]
+    before = copy.deepcopy(members)
+    client = dashboard_lists.config.destination_client
+    accepted = [members[1]] if status is None else []
+    client.put = AsyncMock(
+        side_effect=[{"dashboards": accepted}] if status is None else [_http_error(status), {"dashboards": accepted}]
+    )
+    destination = {"dashboards": []}
+
+    asyncio.run(dashboard_lists.update_dash_list_items("900", members, destination))
+
+    expected = [call(dashboard_lists.dash_list_items_path.format("900"), {"dashboards": [members[1]]})]
+    if status is not None:
+        expected.append(call(dashboard_lists.dash_list_items_path.format("900"), {"dashboards": []}))
+    assert client.put.await_args_list == expected
+    assert destination["dashboards"] == accepted
+    assert members == before
+    assert dashboard_lists.config.logger.warning.call_count == (1 if status is None else 2)
+    assert "dropped_dashboard_ids=missing-custom" in dashboard_lists.config.logger.warning.call_args_list[0].args[0]
