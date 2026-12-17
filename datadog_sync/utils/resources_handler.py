@@ -6,12 +6,12 @@
 from __future__ import annotations
 import asyncio
 import logging
+import re
 import sys
 import time
 from asyncio import Semaphore
 from collections import Counter, defaultdict
 from copy import deepcopy
-from functools import cached_property
 from time import sleep
 from typing import Dict, TYPE_CHECKING, List, Optional, Set, Tuple
 
@@ -24,6 +24,7 @@ from datadog_sync.utils.resource_utils import (
     CustomClientHTTPError,
     FilteredResource,
     ResourceConnectionError,
+    QuotaReachedSkip,
     SkipResource,
     check_diff,
     create_global_downtime,
@@ -49,15 +50,15 @@ _SUMMARY_ID_CHUNK = 50
 
 # Only organization-wide create limits: archive creates may adopt existing items,
 # while retention and role-assignment limits can be item-specific.
-_DESTINATION_QUOTA_PHRASES = {"authn_mappings": ("at most 1000 mappings",)}
+_DESTINATION_QUOTA_PATTERNS = {"authn_mappings": (r"at most \d+ mappings",)}
 
 
 def _destination_quota_reason(resource_type: str, error: Exception) -> Optional[str]:
     if isinstance(error, CustomClientHTTPError) and error.status_code in (400, 403):
-        body = (error.response_body or "").lower()
-        for phrase in _DESTINATION_QUOTA_PHRASES.get(resource_type, ()):
-            if phrase in body:
-                return phrase
+        for pattern in _DESTINATION_QUOTA_PATTERNS.get(resource_type, ()):
+            match = re.search(pattern, error.response_body or "", re.IGNORECASE)
+            if match:
+                return match.group().lower()
     return None
 
 
@@ -214,14 +215,8 @@ class ResourcesHandler:
         self._import_transient_failures_by_type: Dict[str, int] = defaultdict(int)
         self.outcome_counts: Counter = Counter()
         self._role_mapping_error: Optional[Exception] = None
-
-    @cached_property
-    def _quota_errors(self) -> Dict[str, CustomClientHTTPError]:
-        return {}
-
-    @cached_property
-    def _quota_unattempted(self) -> Counter:
-        return Counter()
+        self._quota_errors: Dict[str, CustomClientHTTPError] = {}
+        self._quota_unattempted: Counter = Counter()
 
     @staticmethod
     def _sanitize_reason(err: Exception) -> Tuple[str, str]:
@@ -255,6 +250,8 @@ class ResourcesHandler:
         """
         import aiohttp
 
+        if isinstance(err, QuotaReachedSkip):
+            return str(err), "destination_quota_reached"
         if isinstance(err, SkipResource):
             return err.outcome_reason or type(err).__name__, err.failure_class or "unknown"
         if isinstance(err, CustomClientHTTPError):
@@ -627,8 +624,7 @@ class ResourcesHandler:
                 self.config.logger.debug(f"Running create for {resource_type} with id: {_id}")
                 if resource_type in self._quota_errors:
                     self._quota_unattempted[resource_type] += 1
-                    # Reuse the original failure reason without accumulating per-item tracebacks.
-                    raise self._quota_errors[resource_type].with_traceback(None)
+                    raise QuotaReachedSkip() from self._quota_errors[resource_type]
                 try:
                     await r_class._create_resource(_id, resource)
                 except CustomClientHTTPError as error:

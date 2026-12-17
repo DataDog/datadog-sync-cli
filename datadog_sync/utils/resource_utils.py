@@ -103,6 +103,13 @@ class ResourceConnectionError(Exception):
         self.empty_binding_risk = empty_binding_risk
 
 
+class QuotaReachedSkip(Exception):
+    """An unattempted create that must still count as a failure."""
+
+    def __init__(self) -> None:
+        super().__init__("not attempted: destination quota reached")
+
+
 class CustomClientHTTPError(Exception):
     def __init__(self, response, message=None):
         super().__init__(f"{response.status} {response.message} - {message}")

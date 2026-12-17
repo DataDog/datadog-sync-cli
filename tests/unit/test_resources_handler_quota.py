@@ -5,12 +5,14 @@
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from datadog_sync.model.authn_mappings import AuthNMappings
+from datadog_sync.model.logs_archives import LogsArchives
 from datadog_sync.utils.base_resource import ResourceConfig, ResourceConnectionResult
-from datadog_sync.utils.resource_utils import CustomClientHTTPError
+from datadog_sync.utils.resource_utils import CustomClientHTTPError, QuotaReachedSkip
 from datadog_sync.utils.resources_handler import ResourcesHandler
 from datadog_sync.utils.workers import Counter
 
@@ -45,24 +47,6 @@ def _add(config, resource_type, _id):
     config.state.source[resource_type][_id] = {"id": _id, "value": "new"}
 
 
-def test_quota_state_without_init_is_cached_per_handler(mock_config):
-    handler = object.__new__(ResourcesHandler)
-    other = ResourcesHandler(mock_config)
-    another = object.__new__(ResourcesHandler)
-
-    assert handler._quota_errors == {}
-    assert handler._quota_unattempted == {}
-    error = _error()
-    handler._quota_errors["authn_mappings"] = error
-    handler._quota_unattempted["authn_mappings"] += 1
-
-    assert handler._quota_errors == {"authn_mappings": error}
-    assert handler._quota_unattempted["authn_mappings"] == 1
-    for untouched in (other, another):
-        assert untouched._quota_errors == {}
-        assert untouched._quota_unattempted == {}
-
-
 def test_first_quota_refusal_fails_remaining_creates_only(mock_config):
     handler = _handler(mock_config)
     mock_config.destination_client.post.side_effect = [_error(), None]
@@ -87,9 +71,16 @@ def test_first_quota_refusal_fails_remaining_creates_only(mock_config):
     assert handler.worker.counter.skipped == 0
     failures = [call for call in handler._emit.call_args_list if call.args[3] == "failure"]
     assert len(failures) == 3
-    assert all(call.kwargs == failures[0].kwargs for call in failures)
+    assert failures[0].kwargs["reason"] == "HTTP 400"
+    for failure in failures[1:]:
+        assert failure.kwargs == {
+            "reason": "not attempted: destination quota reached",
+            "failure_class": "destination_quota_reached",
+        }
     summaries = [
-        call for call in mock_config.logger.error.call_args_list if "destination quota reached" in call.args[0]
+        call
+        for call in mock_config.logger.error.call_args_list
+        if call.args[0].startswith("%s: destination quota reached")
     ]
     assert len(summaries) == 1
     assert summaries[0].args == (
@@ -105,6 +96,8 @@ def test_first_quota_refusal_fails_remaining_creates_only(mock_config):
     [
         ("authn_mappings", 400, MAPPING_LIMIT.upper(), True),
         ("authn_mappings", 403, MAPPING_LIMIT, True),
+        ("authn_mappings", 400, "An org can have at most 25 mappings.", True),
+        ("authn_mappings", 403, "An org can have AT MOST 2500 MAPPINGS.", True),
         ("authn_mappings", 409, MAPPING_LIMIT, False),
         ("authn_mappings", 429, MAPPING_LIMIT, False),
         ("authn_mappings", 500, MAPPING_LIMIT, False),
@@ -152,13 +145,21 @@ def test_quota_on_update_does_not_block_creates(mock_config):
     assert handler.worker.counter.successes == 1
 
 
-def test_apply_resets_quota_and_emits_summary_after_persisting_state(mock_config):
+def test_apply_authn_mappings_create_quota_and_summary_after_persisting_state(mock_config):
     from datadog_sync.constants import FALSE
 
     handler = _handler(mock_config)
-    graph = {("authn_mappings", _id): set() for _id in ("first", "second")}
+    mock_config.resources = {
+        "authn_mappings": AuthNMappings(mock_config),
+        "logs_archives": LogsArchives(mock_config),
+    }
+    for model in mock_config.resources.values():
+        model._send_action_metrics = AsyncMock()
+    graph = {("authn_mappings", _id): set() for _id in ("first", "second", "third")}
+    graph[("logs_archives", "other")] = set()
     for resource_type, _id in graph:
         _add(mock_config, resource_type, _id)
+        mock_config.state.source[resource_type][_id]["relationships"] = {}
     handler._quota_errors["authn_mappings"] = _error()
     handler._quota_unattempted["authn_mappings"] = 99
     handler.get_dependency_graph = MagicMock(return_value=(graph, set(), 0))
@@ -168,7 +169,8 @@ def test_apply_resets_quota_and_emits_summary_after_persisting_state(mock_config
     mock_config.cleanup = FALSE
     mock_config.create_global_downtime = False
     mock_config.show_progress_bar = False
-    mock_config.destination_client.post.side_effect = _error()
+    refusal = _error(body="An org can have at most 25 mappings.")
+    mock_config.destination_client.post.side_effect = [refusal, {"data": {"id": "destination-archive"}}]
 
     async def schedule(additional_coros=()):
         for coro in additional_coros:
@@ -180,19 +182,42 @@ def test_apply_resets_quota_and_emits_summary_after_persisting_state(mock_config
     handler.worker.schedule_workers = AsyncMock(side_effect=schedule)
 
     def assert_summary_not_yet_emitted():
-        assert not any("destination quota reached" in call.args[0] for call in mock_config.logger.error.call_args_list)
+        assert not any(
+            call.args[0].startswith("%s: destination quota reached")
+            for call in mock_config.logger.error.call_args_list
+        )
 
     mock_config.state.dump_state.side_effect = assert_summary_not_yet_emitted
-    asyncio.run(handler.apply_resources())
+    with patch("datadog_sync.utils.resources_handler.format_exc_for_log", side_effect=str) as format_error:
+        asyncio.run(handler.apply_resources())
 
-    mock_config.destination_client.post.assert_awaited_once()
+    assert [call.args[0] for call in mock_config.destination_client.post.await_args_list] == [
+        "/api/v2/authn_mappings",
+        "/api/v2/logs/config/archives",
+    ]
+    assert mock_config.state.destination["authn_mappings"] == {}
+    assert mock_config.state.destination["logs_archives"]["other"] == {"id": "destination-archive"}
+    errors = [call.args[0] for call in format_error.call_args_list]
+    assert errors[0] is refusal
+    for error in errors[1:]:
+        assert isinstance(error, QuotaReachedSkip)
+        assert error.__cause__ is refusal
+        assert str(error) == "not attempted: destination quota reached"
+    failures = [call for call in handler._emit.call_args_list if call.args[3] == "failure"]
+    assert [call.args[1] for call in failures] == ["first", "second", "third"]
+    assert failures[0].kwargs["reason"] == "HTTP 400"
+    assert all(call.kwargs["reason"] == "not attempted: destination quota reached" for call in failures[1:])
     mock_config.state.dump_state.assert_called_once()
     summaries = [
-        call for call in mock_config.logger.error.call_args_list if "destination quota reached" in call.args[0]
+        call
+        for call in mock_config.logger.error.call_args_list
+        if call.args[0].startswith("%s: destination quota reached")
     ]
     assert len(summaries) == 1
-    assert summaries[0].args[-1] == 1
-    assert handler.worker.counter.failure == 2
+    assert summaries[0].args[2:] == ("at most 25 mappings", 2)
+    assert handler.worker.counter.failure == 3
+    assert handler.worker.counter.successes == 1
+    assert handler.worker.counter.skipped == 0
 
 
 def test_waiting_create_checks_quota_after_acquiring_semaphore(mock_config):
