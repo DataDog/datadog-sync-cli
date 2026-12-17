@@ -4,11 +4,12 @@
 # Copyright 2019 Datadog, Inc.
 
 from __future__ import annotations
+from copy import deepcopy
 from typing import TYPE_CHECKING, Optional, List, Dict, Tuple, cast
 
 from datadog_sync.constants import Origin
 from datadog_sync.utils.base_resource import BaseResource, ResourceConfig, TaggingConfig
-from datadog_sync.utils.resource_utils import CustomClientHTTPError
+from datadog_sync.utils.resource_utils import CustomClientHTTPError, SecretValueUnavailable
 
 if TYPE_CHECKING:
     from datadog_sync.utils.custom_client import CustomClient
@@ -55,7 +56,9 @@ class SyntheticsGlobalVariables(BaseResource):
         return resource["id"], resource
 
     async def pre_resource_action_hook(self, _id, resource: Dict) -> None:
-        pass
+        if resource.get("value", {}).get("secure") and _id in self.config.state.destination[self.resource_type]:
+            # Validate before the no-diff skip without adding clear values to comparison logs.
+            await self._inject_secret_value(_id, deepcopy(resource))
 
     async def pre_apply_hook(self) -> None:
         pass
@@ -69,6 +72,8 @@ class SyntheticsGlobalVariables(BaseResource):
                 clear = await self.config.source_client.get(self.resource_config.base_path + f"/{_id}/clear")
                 resource.setdefault("value", {})["value"] = clear["value"]["value"]
             except (CustomClientHTTPError, KeyError):
+                if resource.get("value", {}).get("secure"):
+                    raise SecretValueUnavailable() from None
                 self.config.logger.warning(f"Failed to inject secret value for global variable {_id}")
                 resource.setdefault("value", {})["value"] = "SECRET"
 
@@ -86,13 +91,23 @@ class SyntheticsGlobalVariables(BaseResource):
 
         destination_client = self.config.destination_client
 
-        await self._inject_secret_value(_id, resource)
+        secret_error = None
+        try:
+            await self._inject_secret_value(_id, resource)
+        except SecretValueUnavailable as error:
+            secret_error = error
+            resource.setdefault("value", {})["value"] = "SECRET"
 
         if "is_fido" in resource and resource["is_fido"]:
             resource.pop("value")
 
         resp = await destination_client.post(self.resource_config.base_path, resource)
         self._strip_secret_value(resp)
+
+        if secret_error is not None:
+            # Keep the mapping so dependent tests can connect, but never count this as success.
+            self.config.state.destination[self.resource_type][_id] = resp
+            raise secret_error
 
         return _id, resp
 

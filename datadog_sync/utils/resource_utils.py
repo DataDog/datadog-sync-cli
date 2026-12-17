@@ -111,6 +111,11 @@ class CustomClientHTTPError(Exception):
         self.response_body = message
 
 
+class SecretValueUnavailable(Exception):
+    def __init__(self):
+        super().__init__("secret value unavailable: clear value could not be read from source")
+
+
 class DestinationListUnavailable(Exception):
     """A pipeline list failure with diagnostics safe for logs and resource outcomes."""
 
