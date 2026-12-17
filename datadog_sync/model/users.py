@@ -6,12 +6,26 @@
 from __future__ import annotations
 from typing import TYPE_CHECKING, Any, Optional, List, Dict, Tuple, cast
 
+from deepdiff.operator import BaseOperator
+
 from datadog_sync.utils.base_resource import BaseResource, ResourceConfig
 from datadog_sync.utils.custom_client import PaginationConfig
 from datadog_sync.utils.resource_utils import CustomClientHTTPError, SkipResource, check_diff
 
 if TYPE_CHECKING:
     from datadog_sync.utils.custom_client import CustomClient
+
+
+class UsersEmailComparator(BaseOperator):
+    def match(self, level):
+        return level.path() == "root['attributes']['email']" and isinstance(level.t1, str) and isinstance(level.t2, str)
+
+    def give_up_diffing(self, level, diff_instance) -> bool:
+        return level.t1.lower() == level.t2.lower()
+
+    def normalize_value_for_hashing(self, parent: Any, obj: Any) -> Any:
+        # Only the top-level email is case-insensitive; list values stay unchanged.
+        return obj
 
 
 class UserRoleAssignmentError(RuntimeError):
@@ -63,6 +77,7 @@ class Users(BaseResource):
         # difference never drives a spurious PATCH of a field v2 will not accept.
         deep_diff_config={
             "ignore_order": True,
+            "custom_operators": [UsersEmailComparator()],
             "exclude_regex_paths": [r".*\['handle'\]", r".*\['service_account'\]"],
         },
     )
