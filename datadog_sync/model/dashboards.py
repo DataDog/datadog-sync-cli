@@ -22,8 +22,8 @@ if TYPE_CHECKING:
 
 # Substrings we treat as "destination refuses this update because the sync
 # identity cannot edit this dashboard in place". Match must be specific
-# enough that a generic 403 (missing scope, RBAC failure, edge/WAF)
-# does not fall through to the clone path.
+# enough that a generic 403 (missing scope, RBAC failure, edge/WAF) is not
+# mistaken for a read-only copy (e.g. treated as an unmodified preset skip).
 _READ_ONLY_MARKERS = (
     "This dashboard is read-only",
     "user does not have permission to edit",
@@ -120,7 +120,7 @@ class Dashboards(BaseResource):
             )
         except CustomClientHTTPError as e:
             if e.status_code == 403 and self._is_read_only_conflict(e):
-                return await self._handle_read_only_conflict(_id, resource, destination_id)
+                self._handle_read_only_conflict(_id, resource, destination_id)
             raise
 
         return _id, resp
@@ -134,10 +134,16 @@ class Dashboards(BaseResource):
         body = str(err)
         return any(marker in body for marker in _READ_ONLY_MARKERS)
 
-    async def _handle_read_only_conflict(
-        self, _id: str, resource: Dict, destination_id: str
-    ) -> Tuple[str, Dict]:
-        destination_client = self.config.destination_client
+    def _handle_read_only_conflict(self, _id: str, resource: Dict, destination_id: str) -> None:
+        """Decide what a read-only PUT conflict means; the caller re-raises the 403.
+
+        The destination copy stays mapped to the source and the update is
+        reported as failed. Never create a replacement copy here: the
+        replacement inherits whatever made the original read-only for the sync
+        identity (restricted access, preset ownership), so the next run fails
+        the same way and clones again, leaving an orphaned dashboard on
+        destination per run.
+        """
         destination_state = self.config.state.destination[self.resource_type][_id]
         description = destination_state.get("description") or ""
         is_suggested_preset = "[[suggested_dashboards]]" in description
@@ -146,21 +152,18 @@ class Dashboards(BaseResource):
             # Datadog auto-provisions "suggested" dashboards when an integration
             # is installed. If source content matches the preset byte-for-byte
             # in the sync-relevant fields, the update is a no-op — skipping is
-            # safe. If the customer forked the preset, fall through to clone.
+            # safe.
             raise SkipResource(
                 _id,
                 self.resource_type,
                 "Destination is an unmodified Datadog-suggested dashboard preset; source content matches.",
             )
 
-        clone_resp = await destination_client.post(self.resource_config.base_path, resource)
-        new_destination_id = clone_resp.get("id") if isinstance(clone_resp, dict) else None
         self.config.logger.warning(
-            f"dashboard {_id}: destination copy is read-only for the sync identity; "
-            f"cloned as a new dashboard. old dst id={destination_id} new dst id={new_destination_id}. "
-            f"The old copy is left in place on destination and is no longer referenced by sync state.",
+            f"dashboard {_id}: destination copy {destination_id} is read-only for the sync identity; "
+            f"update failed and the existing mapping is kept. Grant the sync identity edit access to "
+            f"destination dashboard {destination_id} to resume syncing it.",
         )
-        return _id, clone_resp
 
     @classmethod
     def _suggested_preset_matches(cls, source: Dict, destination_state: Dict) -> bool:
@@ -171,7 +174,7 @@ class Dashboards(BaseResource):
         # false-match skip that drops customer edits on the floor. If the
         # handler saw a diff (that's why update_resource was invoked), and
         # check_diff still sees a diff after prep, the customer forked the
-        # preset — fall through to clone.
+        # preset — report the update as failed rather than skip.
         destination_copy = deepcopy(destination_state)
         prep_resource(cls.resource_config, destination_copy)
         return not check_diff(cls.resource_config, source, destination_copy)

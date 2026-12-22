@@ -7,8 +7,8 @@
 Unit tests for dashboards resource configuration and short-circuit.
 
 Pins the list_omitted_attr_prefixes opt-in, the prefetched-body
-short-circuit shared with notebooks, and the read-only-conflict
-clone-on-update fallback.
+short-circuit shared with notebooks, and read-only-conflict handling on
+update (fail and keep the mapping; never clone).
 """
 
 import asyncio
@@ -104,45 +104,67 @@ def _make_dashboards_with_destination(dst_state: dict) -> Dashboards:
 
 
 class TestDashboardsReadOnlyConflict:
-    """Coverage for the PUT-403-read-only fallback path introduced in T29.
+    """PUT-403-read-only handling on update.
 
     When the destination refuses the update because the copy on that side is
-    read-only for the sync identity, we fall back to POST (clone) so the
-    customer's source content still lands on destination. If the destination
-    is an unmodified Datadog-suggested preset AND source matches it byte-for-
-    byte on the sync-relevant fields, we SkipResource instead.
+    read-only for the sync identity, the update fails with the original 403
+    and the existing source->destination mapping is kept. No replacement
+    dashboard is created: a replacement inherits the same read-only access,
+    so cloning repeats every run and orphans one destination dashboard per
+    run. If the destination is an unmodified Datadog-suggested preset AND
+    source matches it byte-for-byte on the sync-relevant fields, we
+    SkipResource instead.
     """
 
-    def test_update_falls_back_to_clone_on_read_only_error(self):
-        """PUT returns 403 'This dashboard is read-only' -> POST is issued
-        with the source body and its response is returned as the new state."""
+    def test_read_only_error_fails_without_clone(self):
+        """PUT returns 403 'This dashboard is read-only' -> the 403 propagates
+        and no POST is issued."""
         dashboards = _make_dashboards_with_destination({"id": "dst-old"})
-        dashboards.config.destination_client.put = AsyncMock(side_effect=_read_only_error())
-        dashboards.config.destination_client.post = AsyncMock(return_value={"id": "dst-new", "title": "src"})
+        err = _read_only_error()
+        dashboards.config.destination_client.put = AsyncMock(side_effect=err)
+        dashboards.config.destination_client.post = AsyncMock()
         source = {"title": "src", "widgets": [], "tags": []}
 
-        _id, resp = asyncio.run(dashboards.update_resource("abc-123", source))
+        with pytest.raises(CustomClientHTTPError) as exc:
+            asyncio.run(dashboards.update_resource("abc-123", source))
 
+        assert exc.value is err
         dashboards.config.destination_client.put.assert_awaited_once()
-        dashboards.config.destination_client.post.assert_awaited_once_with("/api/v1/dashboard", source)
-        assert _id == "abc-123"
-        assert resp == {"id": "dst-new", "title": "src"}
+        dashboards.config.destination_client.post.assert_not_awaited()
+        warning = dashboards.config.logger.warning.call_args.args[0]
+        assert "dst-old" in warning
+        assert "mapping is kept" in warning
 
-    def test_update_falls_back_to_clone_on_user_permission_error(self):
-        """The alternate JSON:API-shaped 403 body triggers the same clone path."""
+    def test_user_permission_error_fails_without_clone(self):
+        """The alternate JSON:API-shaped 403 body takes the same no-clone path."""
         dashboards = _make_dashboards_with_destination({"id": "dst-old"})
         dashboards.config.destination_client.put = AsyncMock(side_effect=_user_no_permission_error())
+        dashboards.config.destination_client.post = AsyncMock()
+
+        with pytest.raises(CustomClientHTTPError):
+            asyncio.run(dashboards.update_resource("abc-123", {"title": "src", "widgets": []}))
+        dashboards.config.destination_client.post.assert_not_awaited()
+
+    def test_read_only_error_keeps_destination_mapping(self):
+        """Regression pin for the clone loop: across repeated runs the
+        destination state must keep pointing at the original copy, and no
+        dashboard is ever created."""
+        dst_state = {"id": "dst-old", "title": "src"}
+        dashboards = _make_dashboards_with_destination(dst_state)
+        dashboards.config.destination_client.put = AsyncMock(side_effect=_read_only_error())
         dashboards.config.destination_client.post = AsyncMock(return_value={"id": "dst-new"})
-        source = {"title": "src", "widgets": []}
 
-        _id, resp = asyncio.run(dashboards.update_resource("abc-123", source))
+        for _ in range(3):
+            with pytest.raises(CustomClientHTTPError):
+                asyncio.run(dashboards._update_resource("abc-123", {"title": "src", "restricted_roles": ["r1"]}))
 
-        dashboards.config.destination_client.post.assert_awaited_once()
-        assert resp["id"] == "dst-new"
+        assert dashboards.config.state.destination["dashboards"]["abc-123"] is dst_state
+        assert dashboards.config.state.destination["dashboards"]["abc-123"]["id"] == "dst-old"
+        assert dashboards.config.destination_client.put.await_count == 3
+        dashboards.config.destination_client.post.assert_not_awaited()
 
     def test_update_reraises_unrelated_403(self):
-        """A 403 that is not the read-only class must not silently clone —
-        the caller upstream needs to see it as a real failure."""
+        """A 403 that is not the read-only class propagates unchanged."""
         dashboards = _make_dashboards_with_destination({"id": "dst-old"})
         err = _unrelated_403_error()
         dashboards.config.destination_client.put = AsyncMock(side_effect=err)
@@ -155,8 +177,8 @@ class TestDashboardsReadOnlyConflict:
     def test_update_reraises_generic_permission_403_without_edit_marker(self):
         """A 403 whose body says 'does not have permission' but WITHOUT the
         read-only edit marker must propagate. Pins the narrowed marker so a
-        future change back to a broad substring doesn't silently start
-        cloning dashboards for unrelated RBAC / scope failures."""
+        future change back to a broad substring doesn't start treating
+        unrelated RBAC / scope failures as read-only copies."""
         resp = MagicMock()
         resp.status = 403
         resp.message = "Forbidden"
@@ -203,11 +225,11 @@ class TestDashboardsReadOnlyConflict:
         assert "suggested" in str(exc.value).lower()
         dashboards.config.destination_client.post.assert_not_awaited()
 
-    def test_suggested_preset_with_layout_type_divergence_is_cloned(self):
+    def test_suggested_preset_with_layout_type_divergence_is_not_skipped(self):
         """Regression pin: the preset-match predicate must not restrict itself
         to a hand-picked subset of fields. If source diverges from destination
         on layout_type (a dashboard-shape field), the customer forked the
-        preset — clone, do not skip."""
+        preset — do not skip; the read-only 403 propagates (no clone)."""
         dst_state = {
             "id": "dst-old",
             "description": "[[suggested_dashboards]]",
@@ -220,7 +242,7 @@ class TestDashboardsReadOnlyConflict:
         }
         dashboards = _make_dashboards_with_destination(dst_state)
         dashboards.config.destination_client.put = AsyncMock(side_effect=_read_only_error())
-        dashboards.config.destination_client.post = AsyncMock(return_value={"id": "dst-new"})
+        dashboards.config.destination_client.post = AsyncMock()
         source = {
             "title": "preset title",
             "widgets": [],
@@ -233,13 +255,14 @@ class TestDashboardsReadOnlyConflict:
             "reflow_type": "auto",
         }
 
-        _id, resp = asyncio.run(dashboards.update_resource("abc-123", source))
-        dashboards.config.destination_client.post.assert_awaited_once()
-        assert resp["id"] == "dst-new"
+        with pytest.raises(CustomClientHTTPError):
+            asyncio.run(dashboards.update_resource("abc-123", source))
+        dashboards.config.destination_client.post.assert_not_awaited()
 
-    def test_suggested_preset_with_diverged_source_is_cloned(self):
-        """Source customized on top of a suggested preset: clone, don't skip
-        (would otherwise lose customer edits)."""
+    def test_suggested_preset_with_diverged_source_is_not_skipped(self):
+        """Source customized on top of a suggested preset: do not skip (that
+        would silently drop customer edits); the read-only 403 propagates and
+        no clone is created."""
         dst_state = {
             "id": "dst-old",
             "description": "[[suggested_dashboards]]",
@@ -250,7 +273,7 @@ class TestDashboardsReadOnlyConflict:
         }
         dashboards = _make_dashboards_with_destination(dst_state)
         dashboards.config.destination_client.put = AsyncMock(side_effect=_read_only_error())
-        dashboards.config.destination_client.post = AsyncMock(return_value={"id": "dst-new"})
+        dashboards.config.destination_client.post = AsyncMock()
         source = {
             "title": "preset title",
             "widgets": [{"definition": {"type": "timeseries"}}],  # customer added a widget
@@ -259,23 +282,24 @@ class TestDashboardsReadOnlyConflict:
             "description": "[[suggested_dashboards]]",
         }
 
-        _id, resp = asyncio.run(dashboards.update_resource("abc-123", source))
-        dashboards.config.destination_client.post.assert_awaited_once_with("/api/v1/dashboard", source)
-        assert resp["id"] == "dst-new"
+        with pytest.raises(CustomClientHTTPError):
+            asyncio.run(dashboards.update_resource("abc-123", source))
+        dashboards.config.destination_client.post.assert_not_awaited()
 
-    def test_read_only_conflict_with_no_description_still_clones(self):
+    def test_read_only_conflict_with_no_description_fails(self):
         """If destination state has no `description` field, the
-        suggested-preset check must not crash and must clone."""
+        suggested-preset check must not crash; the 403 propagates."""
         dashboards = _make_dashboards_with_destination({"id": "dst-old"})
         dashboards.config.destination_client.put = AsyncMock(side_effect=_read_only_error())
-        dashboards.config.destination_client.post = AsyncMock(return_value={"id": "dst-new"})
+        dashboards.config.destination_client.post = AsyncMock()
         source = {"title": "src"}
 
-        _id, resp = asyncio.run(dashboards.update_resource("abc-123", source))
-        assert resp["id"] == "dst-new"
+        with pytest.raises(CustomClientHTTPError):
+            asyncio.run(dashboards.update_resource("abc-123", source))
+        dashboards.config.destination_client.post.assert_not_awaited()
 
     def test_non_403_error_reraised(self):
-        """A 500 during update propagates as-is (no clone attempt)."""
+        """A 500 during update propagates as-is (no create attempt)."""
         dashboards = _make_dashboards_with_destination({"id": "dst-old"})
         resp = MagicMock()
         resp.status = 500
