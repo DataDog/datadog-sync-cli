@@ -1,5 +1,13 @@
 # Changelog
 
+## 7.0.12 / 2026-12-22
+
+### Fixed
+* fix(dashboards): fail on read-only update instead of cloning by @riyazsh in https://github.com/DataDog/datadog-sync-cli/pull/791
+
+
+**Full Changelog**: https://github.com/DataDog/datadog-sync-cli/compare/7.0.11...7.0.12
+
 ## 7.0.11 / 2026-12-22
 
 ### Fixed
