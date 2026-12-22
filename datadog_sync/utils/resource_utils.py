@@ -343,7 +343,23 @@ def del_null_attr(resource_config, k_list, resources):
             del_null_attr(resource_config, k_list[1:], resource[k_list[0]])
 
 
+def _drop_empty_equivalent_attrs(resource_config, resource):
+    keys = getattr(resource_config, "diff_empty_equivalent_attrs", None)
+    if not isinstance(keys, (list, tuple)) or not keys or not isinstance(resource, dict):
+        return resource
+    if not any(key in resource and resource[key] in (None, []) for key in keys):
+        return resource
+    # Shallow copy: only top-level keys are removed, so callers' objects are not mutated.
+    normalized = dict(resource)
+    for key in keys:
+        if key in normalized and normalized[key] in (None, []):
+            del normalized[key]
+    return normalized
+
+
 def check_diff(resource_config, resource, state):
+    resource = _drop_empty_equivalent_attrs(resource_config, resource)
+    state = _drop_empty_equivalent_attrs(resource_config, state)
     diff = DeepDiff(
         resource,
         state,
