@@ -107,6 +107,8 @@ class ResourceConfig:
     # When both are set, `concurrent=False` wins (serial behavior).
     max_concurrent: Optional[int] = None
     async_semaphore: Optional[Semaphore] = None
+    # Allowed keys within each named top-level dictionary; None preserves all keys.
+    included_attributes: Optional[Dict[str, List[str]]] = None
 
     async def init_async(self) -> None:
         # Both Lock and Semaphore bind to the current running event loop on
