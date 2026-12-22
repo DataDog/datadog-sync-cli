@@ -1,5 +1,16 @@
 # Changelog
 
+## 7.0.11 / 2026-12-22
+
+### Fixed
+* Stop creating authentication mappings after the destination mapping limit by @nathantournant in https://github.com/DataDog/datadog-sync-cli/pull/788
+* Compare only managed user attributes to avoid no-op updates by @nathantournant in https://github.com/DataDog/datadog-sync-cli/pull/783
+### Added
+* minimize-reads: allow --id-file state scoping for synthetics_tests by @nathantournant in https://github.com/DataDog/datadog-sync-cli/pull/784
+
+
+**Full Changelog**: https://github.com/DataDog/datadog-sync-cli/compare/7.0.10...7.0.11
+
 ## 7.0.10 / 2026-12-15
 
 ### Fixed
