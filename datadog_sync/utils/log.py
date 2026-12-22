@@ -7,9 +7,20 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import logging
+from typing import Union
 
 from datadog_sync.constants import LOGGER_NAME
 from datadog_sync.utils.ndjson import write_ndjson_line
+
+
+_logged_messages: set[str] = set()
+
+
+def log_once(logger: Union[Log, logging.Logger], level: str, message: str) -> None:
+    """Log a startup banner once per process, even across logger instances."""
+    if message not in _logged_messages:
+        _logged_messages.add(message)
+        getattr(logger, level)(message)
 
 
 def _configure_logging(verbose: bool) -> None:
