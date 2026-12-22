@@ -308,8 +308,7 @@ def test_mobile_import_versions_and_test_apply_only_require_referenced_version(
     cfg.state.source[module.TESTS_TYPE][imported_id] = imported
     cfg.state.destination["synthetics_mobile_applications"]["app"] = {"id": "dest-app"}
     cfg.resources = {module.TESTS_TYPE: tests, module.MOBILE_TYPE: versions}
-    handler = object.__new__(ResourcesHandler)
-    handler.config = cfg
+    handler = ResourcesHandler(cfg)
     handler.worker = MagicMock()
     handler.sorter = MagicMock()
     handler._emit = MagicMock()
@@ -924,8 +923,7 @@ def test_force_missing_dependency_sync_never_downloads_files(model_class, tmp_pa
     model = model_class(cfg)
     if model_class is SyntheticsTests:
         model.versions = [{"id": "version", "application_id": "app"}]
-    handler = object.__new__(ResourcesHandler)
-    handler.config = cfg
+    handler = ResourcesHandler(cfg)
     handler._emit = MagicMock()
     handler._resource_connections = MagicMock(return_value=(set(), set()))
     handler._dependency_graph = {}
@@ -992,8 +990,7 @@ def test_import_flushes_after_forced_dependencies_before_prune(tmp_path, monkeyp
     cfg.force_missing_dependencies = True
     cfg.synthetics_binaries_max_bytes = 3
     storage.put_blob(module.mobile_version_key("old"), [b"old"])
-    handler = object.__new__(ResourcesHandler)
-    handler.config = cfg
+    handler = ResourcesHandler(cfg)
     handler.worker = MagicMock()
     handler.worker.counter.failure = 0
     handler.worker.init_workers = AsyncMock()
@@ -1054,8 +1051,7 @@ def test_migrate_and_reset_backup_leave_staged_files_untouched(tmp_path, command
     cfg.force_missing_dependencies = False
     cfg.state.dump_state = MagicMock()
     cfg.state._data = SimpleNamespace(source={resource_type: {} for resource_type in cfg.resources_arg})
-    handler = object.__new__(ResourcesHandler)
-    handler.config = cfg
+    handler = ResourcesHandler(cfg)
     handler.worker = MagicMock()
     handler.worker.counter.failure = 0
 
@@ -1088,8 +1084,7 @@ def test_import_listing_failure_skips_staging_and_pruning(tmp_path):
     cfg = config(storage)
     cfg.force_missing_dependencies = False
     cfg.state.dump_state = MagicMock()
-    handler = object.__new__(ResourcesHandler)
-    handler.config = cfg
+    handler = ResourcesHandler(cfg)
     handler.worker = MagicMock()
     handler.worker.counter.failure = 0
 
@@ -1158,8 +1153,7 @@ def test_mobile_signed_url_errors_are_safe_through_apply_handler(tmp_path, failu
     session.put.side_effect = error if failure_point == "upload" else None
     session.put.return_value = response
     session.close = AsyncMock(side_effect=error if failure_point == "close" else None)
-    handler = object.__new__(ResourcesHandler)
-    handler.config = cfg
+    handler = ResourcesHandler(cfg)
     handler.worker = MagicMock()
     handler.sorter = MagicMock()
     handler._emit = MagicMock()
