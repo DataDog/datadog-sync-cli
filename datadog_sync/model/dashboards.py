@@ -54,6 +54,10 @@ class Dashboards(BaseResource):
             "notify_list",
         ],
         skip_resource_mapping=True,
+        # An empty restricted_roles comes back as [] from one side and omitted
+        # from the other; without this every unrestricted dashboard updates on
+        # every run (and a read-only copy fails on every run).
+        diff_empty_equivalent_attrs=["restricted_roles"],
         # The LIST endpoint omits widgets. Filters that reference widgets.*
         # are list-unsafe and are deferred to the post-GET pass in
         # base_resource._import_resource (which evaluates --filter against

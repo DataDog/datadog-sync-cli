@@ -109,6 +109,12 @@ class ResourceConfig:
     async_semaphore: Optional[Semaphore] = None
     # Allowed keys within each named top-level dictionary; None preserves all keys.
     included_attributes: Optional[Dict[str, List[str]]] = None
+    # Top-level keys where an absent key, None and [] all mean "empty" and must
+    # compare equal in check_diff. Comparison-only: API payloads and stored
+    # state are left untouched, and a non-empty value still diffs normally.
+    # Motivating case: dashboards' restricted_roles, which the API returns as []
+    # on one side and omits on the other, producing an update on every run.
+    diff_empty_equivalent_attrs: List[str] = field(default_factory=list)
 
     async def init_async(self) -> None:
         # Both Lock and Semaphore bind to the current running event loop on
