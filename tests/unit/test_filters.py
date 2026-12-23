@@ -369,6 +369,28 @@ def test_filters(config, _filter, r_type, r_obj, expected):
     assert resource.filter(r_obj) == expected
 
 
+@pytest.mark.parametrize(
+    "operator, value, expected",
+    [
+        # No operator defaults to ExactMatch
+        ("", "prod", True),
+        ("", "staging", True),
+        ("", "prod-old", False),
+        ("", "old-staging", False),
+        (";Operator=ExactMatch", "prod", True),
+        (";Operator=ExactMatch", "staging", True),
+        (";Operator=ExactMatch", "prod-old", False),
+        (";Operator=ExactMatch", "old-staging", False),
+        (";Operator=SubString", "my prod monitor", True),
+        (";Operator=SubString", "my staging monitor", True),
+        (";Operator=SubString", "my dev monitor", False),
+    ],
+)
+def test_filters_alternation(operator, value, expected):
+    _filter = [f"Type=r_test;Name=attr;Value=prod|staging{operator}"]
+    assert filters_is_match_helper(_filter, "r_test", {"attr": value}, expected)
+
+
 def filters_is_match_helper(_filter, r_type, r_obj, expected) -> bool:
     filters = process_filters(_filter)
 
