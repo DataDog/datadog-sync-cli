@@ -38,15 +38,11 @@ class DashboardLists(BaseResource):
 
         return resp["dashboard_lists"]
 
-    async def import_resource(
-        self, _id: Optional[str] = None, resource: Optional[Dict] = None
-    ) -> Tuple[str, Dict]:
+    async def import_resource(self, _id: Optional[str] = None, resource: Optional[Dict] = None) -> Tuple[str, Dict]:
         source_client = self.config.source_client
 
         if _id:
-            resource = await source_client.get(
-                self.resource_config.base_path + f"/{_id}"
-            )
+            resource = await source_client.get(self.resource_config.base_path + f"/{_id}")
 
         resource = cast(dict, resource)
         _id = str(resource["id"])
@@ -69,7 +65,7 @@ class DashboardLists(BaseResource):
         return _id, resource
 
     async def pre_resource_action_hook(self, _id, resource: Dict) -> None:
-        self._drop_non_portable_dashboards(_id, resource)
+        pass
 
     async def pre_apply_hook(self) -> None:
         pass
@@ -127,69 +123,35 @@ class DashboardLists(BaseResource):
     async def delete_resource(self, _id: str) -> None:
         destination_client = self.config.destination_client
         await destination_client.delete(
-            self.resource_config.base_path
-            + f"/{self.config.state.destination[self.resource_type][_id]['id']}"
+            self.resource_config.base_path + f"/{self.config.state.destination[self.resource_type][_id]['id']}"
         )
 
-    def connect_id(
-        self, key: str, r_obj: Dict, resource_to_connect: str
-    ) -> Optional[List[str]]:
-        if resource_to_connect == "dashboards" and self._is_non_portable_dashboard(
-            r_obj
-        ):
+    def connect_id(self, key: str, r_obj: Dict, resource_to_connect: str) -> Optional[List[str]]:
+        if resource_to_connect == "dashboards" and self._is_builtin_dashboard(r_obj):
             return None
         return super(DashboardLists, self).connect_id(key, r_obj, resource_to_connect)
 
-    def extract_source_ids(
-        self, key: str, r_obj: Dict, resource_to_connect: str
-    ) -> Optional[List[str]]:
-        if resource_to_connect == "dashboards" and self._is_non_portable_dashboard(
-            r_obj
-        ):
+    def extract_source_ids(self, key: str, r_obj: Dict, resource_to_connect: str) -> Optional[List[str]]:
+        if resource_to_connect == "dashboards" and self._is_builtin_dashboard(r_obj):
             return None
         return super().extract_source_ids(key, r_obj, resource_to_connect)
 
     @staticmethod
-    def _is_non_portable_dashboard(r_obj: Dict) -> bool:
+    def _is_builtin_dashboard(r_obj: Dict) -> bool:
         return str(r_obj.get("type", "")).startswith(("integration_", "host_"))
 
-    def _drop_non_portable_dashboards(self, _id: str, resource: Dict) -> None:
-        dashboards = resource.get("dashboards")
-        if not isinstance(dashboards, list):
-            return
-
-        portable_dashboards = [
-            dash for dash in dashboards if not self._is_non_portable_dashboard(dash)
-        ]
-        if len(portable_dashboards) == len(dashboards):
-            return
-
-        dropped = sorted(
-            str(dash.get("id", ""))
-            for dash in dashboards
-            if self._is_non_portable_dashboard(dash)
-        )
-        self.config.logger.info(
-            "dropping non-portable (integration/host) dashboards from dashboard list before sync; "
-            "their IDs are not portable across orgs; "
-            f"dropped_dashboard_ids={','.join(dropped)}",
-            resource_type=self.resource_type,
-            _id=_id,
-        )
-        resource["dashboards"] = portable_dashboards
-
-    async def update_dash_list_items(
-        self, _id: str, dashboards: List[Dict], dashboard_list: dict
-    ):
+    async def update_dash_list_items(self, _id: str, dashboards: List[Dict], dashboard_list: dict):
+        known_ids = {str(v.get("id")) for v in self.config.state.destination["dashboards"].values()}
+        # Built-ins bypass custom-dashboard mapping; unresolved custom IDs would fail the whole PUT.
         payload = {
             "dashboards": [
-                dash for dash in dashboards if not self._is_non_portable_dashboard(dash)
+                dash for dash in dashboards if self._is_builtin_dashboard(dash) or str(dash.get("id")) in known_ids
             ]
         }
-        # Unresolved members keep their source id and would 404 the whole PUT; later syncs retry them.
-        known_ids = {str(v.get("id")) for v in self.config.state.destination["dashboards"].values()}
         unresolved = sorted(
-            str(dash.get("id", "")) for dash in payload["dashboards"] if str(dash.get("id")) not in known_ids
+            str(dash.get("id", ""))
+            for dash in dashboards
+            if not self._is_builtin_dashboard(dash) and str(dash.get("id")) not in known_ids
         )
         if unresolved:
             self.config.logger.warning(
@@ -198,9 +160,32 @@ class DashboardLists(BaseResource):
                 resource_type=self.resource_type,
                 _id=_id,
             )
-            payload["dashboards"] = [dash for dash in payload["dashboards"] if str(dash.get("id")) in known_ids]
         destination_client = self.config.destination_client
-        dashboards = await destination_client.put(
-            self.dash_list_items_path.format(_id), payload
-        )
-        dashboard_list.update(dashboards)
+        try:
+            response = await destination_client.put(self.dash_list_items_path.format(_id), payload)
+        except CustomClientHTTPError as e:
+            dropped = sorted(
+                str(dash.get("id", "")) for dash in payload["dashboards"] if self._is_builtin_dashboard(dash)
+            )
+            if (
+                e.status_code not in (400, 422)
+                or not dropped
+                or any(
+                    str(dash.get("id")) in (e.response_body or "")
+                    for dash in dashboards
+                    if not self._is_builtin_dashboard(dash)
+                )
+            ):
+                raise
+            self.config.logger.warning(
+                f"destination rejected the membership update (HTTP {e.status_code}); "
+                "retrying without built-in dashboards, which may be unsupported there; "
+                f"dropped_dashboard_ids={','.join(dropped)}",
+                resource_type=self.resource_type,
+                _id=_id,
+            )
+            response = await destination_client.put(
+                self.dash_list_items_path.format(_id),
+                {"dashboards": [dash for dash in payload["dashboards"] if not self._is_builtin_dashboard(dash)]},
+            )
+        dashboard_list.update(response)
