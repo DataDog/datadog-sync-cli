@@ -195,14 +195,19 @@ def handle_deprecated_operator(f_dict):
     operator_lower = f_dict[FILTER_OPERATOR_KEY].lower()
     reg_exp = f_dict[FILTER_VALUE_KEY]
 
+    # `|` binds looser than the text added below, so `^a|b$` would match anything starting with `a`.
+    # Values without `|` stay as is, because ID-targeted loading reads literal IDs back from `^<id>$`.
+    if "|" in reg_exp:
+        reg_exp = f"(?:{reg_exp})"
+
     if operator_lower == SUBSTRING_OPERATOR:
-        reg_exp = f".*{f_dict[FILTER_VALUE_KEY]}.*"
+        reg_exp = f".*{reg_exp}.*"
         log.warning(
             "The Filter Operator `SubString` will be removed in future versions, please refer to the Best \
             Practices Section in our README.md for more information."
         )
 
     elif operator_lower == EXACT_MATCH_OPERATOR:
-        reg_exp = f"^{f_dict[FILTER_VALUE_KEY]}$"
+        reg_exp = f"^{reg_exp}$"
 
     f_dict[FILTER_VALUE_KEY] = reg_exp
