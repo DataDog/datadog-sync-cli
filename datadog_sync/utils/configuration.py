@@ -78,6 +78,8 @@ class Configuration(object):
     backup_before_reset: bool
     show_progress_bar: bool
     allow_self_lockout: bool
+    user_role_removal_mode: str = "off"
+    user_role_removal_max_percent: int = 5
     datadog_host_override: Optional[str] = None
     alter_flex_logs_retention_days: Optional[int] = None
     alter_logs_indexes_retention_days: Optional[int] = None
@@ -931,6 +933,8 @@ def build_config(cmd: Command, **kwargs: Optional[Any]) -> Configuration:
         backup_before_reset=backup_before_reset,
         show_progress_bar=show_progress_bar,
         allow_self_lockout=allow_self_lockout,
+        user_role_removal_mode=kwargs.get("user_role_removal_mode", "off"),
+        user_role_removal_max_percent=kwargs.get("user_role_removal_max_percent", 5),
         datadog_host_override=datadog_host_override,
         alter_flex_logs_retention_days=alter_flex_logs_retention_days,
         alter_logs_indexes_retention_days=alter_logs_indexes_retention_days,

@@ -5,6 +5,9 @@
 
 from __future__ import annotations
 from typing import TYPE_CHECKING, Any, Optional, List, Dict, Tuple, cast
+from copy import deepcopy
+
+from datadog_sync.constants import Command, Origin
 
 from deepdiff.operator import BaseOperator
 
@@ -114,7 +117,110 @@ class Users(BaseResource):
             self._warn_on_account_type_mismatch(_id, resource, destination)
 
     async def pre_apply_hook(self) -> None:
-        pass
+        # The handler swallows hook exceptions: deny before any planning work or await.
+        self._role_removal_allowed = False
+        self._role_removal_plan: Dict[str, set[str]] = {}
+        self._fresh_role_users: set[str] = set()
+        if (
+            self.config.user_role_removal_mode == "off"
+            or self.config.command not in (Command.SYNC.value, Command.MIGRATE.value)
+            or self.resource_type not in self.config.resources_arg
+        ):
+            return
+
+        try:
+            state = self.config.state
+            selected = []
+            for _id, source in state.source[self.resource_type].items():
+                if not self.filter(source):
+                    continue
+                destination = state.destination[self.resource_type].get(_id)
+                if destination is None:
+                    destination = self._existing_resources_map.get(self.get_resource_mapping_key(source))
+                if destination is not None:
+                    selected.append((_id, source, destination))
+
+            state.ensure_resource_type_loaded("roles", origin=Origin.DESTINATION)
+            role_map = state.destination["roles"]
+            tracked = {r["id"] for r in role_map.values()}
+            plan = {}
+            fresh_memberships = []
+            for _id, source, destination in selected:
+                roles = await self._read_user_roles(destination["id"])
+                fresh_memberships.append((_id, destination, roles))
+                original_roles = source["relationships"]["roles"]["data"]
+                if not original_roles or any(r["id"] not in role_map for r in original_roles):
+                    continue
+                desired = {role_map[r["id"]]["id"] for r in original_roles}
+                candidates = {r["id"] for r in roles} & tracked - desired
+                if candidates:
+                    plan[_id] = candidates
+                    for role_id in sorted(candidates):
+                        self.config.logger.info(
+                            "users: would remove destination user %s from role %s", destination["id"], role_id
+                        )
+
+            percent = self.config.user_role_removal_max_percent
+            cap = len(selected) * percent // 100
+            allowed = len(plan) <= cap
+            self.config.logger.info(
+                "users: role removal cap %s: affected=%d selected=%d percentage=%d cap=%d",
+                "allowed" if allowed else "blocked",
+                len(plan),
+                len(selected),
+                percent,
+                cap,
+            )
+            for _id, destination, roles in fresh_memberships:
+                destination.setdefault("relationships", {})["roles"] = {"data": roles}
+                self._fresh_role_users.add(_id)
+            self._role_removal_plan = plan
+            self._role_removal_allowed = allowed
+            if not allowed:
+                self.config.fatal_error = True
+        except Exception as e:
+            self.config.fatal_error = True
+            self.config.logger.error("users: role removal planning blocked: %s", e)
+
+    async def _read_user_roles(self, user_id: str) -> List[Dict]:
+        response = await self.config.destination_client.get(self.resource_config.base_path + f"/{user_id}")
+        user = response["data"]
+        if user["type"] != "users" or user["id"] != user_id:
+            raise ValueError("Unexpected user identity in fresh role membership response")
+        roles = user["relationships"]["roles"]["data"]
+        if not isinstance(roles, list) or any(
+            not isinstance(r, dict) or r.get("type") != "roles" or not isinstance(r.get("id"), str) or not r["id"]
+            for r in roles
+        ):
+            raise ValueError("Invalid fresh role membership response")
+        return deepcopy(roles)
+
+    async def _remove_planned_roles(self, _id: str, user: Dict) -> None:
+        if (
+            not getattr(self, "_role_removal_allowed", False)
+            or self.config.user_role_removal_mode != "apply"
+            or _id not in self._role_removal_plan
+        ):
+            return
+        candidates = self._role_removal_plan[_id]
+        try:
+            roles = await self._read_user_roles(user["id"])
+        except Exception as e:
+            self.config.logger.error("users: role removal recheck failed for %s: %s", user["id"], e)
+            raise UserRoleAssignmentError(user, sorted(candidates)) from e
+        user.setdefault("relationships", {})["roles"] = {"data": roles}
+        remaining = {r["id"] for r in roles}
+        failures = []
+        for role_id in sorted(candidates & remaining):
+            if len(remaining) <= 1:
+                break
+            if await self.remove_user_from_role(user["id"], role_id):
+                remaining.remove(role_id)
+                roles[:] = [r for r in roles if r["id"] != role_id]
+            else:
+                failures.append(role_id)
+        if failures:
+            raise UserRoleAssignmentError(user, failures)
 
     async def create_resource(self, _id: str, resource: Dict) -> Tuple[str, Dict]:
         key = self.get_resource_mapping_key(resource)
@@ -262,6 +368,7 @@ class Users(BaseResource):
                     destination_user,
                     resource.get("relationships", {}).get("roles", {}).get("data", []),
                 )
+                await self._remove_planned_roles(_id, destination_user)
             except UserRoleAssignmentError as e:
                 # Continue with unrelated attribute updates, then report the
                 # partial role failure so the apply handler does not emit success.
@@ -276,7 +383,13 @@ class Users(BaseResource):
                 self.resource_config.base_path + f"/{destination_user['id']}",
                 {"data": resource},
             )
-            updated_user = self._merge_role_state(resp["data"], destination_user)
+            if _id in getattr(self, "_fresh_role_users", set()):
+                updated_user = resp["data"]
+                updated_user.setdefault("relationships", {})["roles"] = deepcopy(
+                    destination_user["relationships"]["roles"]
+                )
+            else:
+                updated_user = self._merge_role_state(resp["data"], destination_user)
 
             if role_error is not None:
                 self.config.state.destination[self.resource_type][_id] = updated_user
@@ -304,10 +417,12 @@ class Users(BaseResource):
             self.config.logger.error("error adding user: %s to role %s: %s", user_id, role_id, e)
             return False
 
-    async def remove_user_from_role(self, user_id, role_id):
+    async def remove_user_from_role(self, user_id, role_id) -> bool:
         destination_client = self.config.destination_client
         payload = {"data": {"id": user_id, "type": "users"}}
         try:
-            await destination_client.delete(self.roles_path.format(role_id), payload)
+            await destination_client.delete(self.roles_path.format(role_id), body=payload)
+            return True
         except CustomClientHTTPError as e:
             self.config.logger.error("error removing user: %s from role %s: %s", user_id, role_id, e)
+            return False
