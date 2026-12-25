@@ -195,14 +195,16 @@ def handle_deprecated_operator(f_dict):
     operator_lower = f_dict[FILTER_OPERATOR_KEY].lower()
     reg_exp = f_dict[FILTER_VALUE_KEY]
 
+    value = f_dict[FILTER_VALUE_KEY]
+    # Wrap in a non-capturing group so ``|`` in the value does not break anchor/wildcard precedence.
     if operator_lower == SUBSTRING_OPERATOR:
-        reg_exp = f".*{f_dict[FILTER_VALUE_KEY]}.*"
+        reg_exp = f".*(?:{value}).*"
         log.warning(
             "The Filter Operator `SubString` will be removed in future versions, please refer to the Best \
             Practices Section in our README.md for more information."
         )
 
     elif operator_lower == EXACT_MATCH_OPERATOR:
-        reg_exp = f"^{f_dict[FILTER_VALUE_KEY]}$"
+        reg_exp = f"^(?:{value})$"
 
     f_dict[FILTER_VALUE_KEY] = reg_exp

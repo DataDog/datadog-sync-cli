@@ -391,3 +391,45 @@ def test_load_filter_file_accepts_valid_entry():
     payload = '[{"type": "monitors", "name": "title", "value": "prod"}]'
     entries = load_filter_file(io.StringIO(payload))
     assert entries[0]["type"] == "monitors"
+
+
+@pytest.mark.parametrize(
+    "filter_str, resource, expected",
+    [
+        # ExactMatch: alternation must not break start/end anchors (issue #793)
+        (
+            "Type=monitors;Name=name;Value=prod|staging;Operator=ExactMatch",
+            {"name": "prod-old"},
+            False,
+        ),
+        (
+            "Type=monitors;Name=name;Value=prod|staging;Operator=ExactMatch",
+            {"name": "prod"},
+            True,
+        ),
+        (
+            "Type=monitors;Name=name;Value=prod|staging;Operator=ExactMatch",
+            {"name": "staging"},
+            True,
+        ),
+        # SubString: alternation must not break wildcards (issue #793)
+        (
+            "Type=monitors;Name=name;Value=prod|staging;Operator=SubString",
+            {"name": "my staging monitor"},
+            True,
+        ),
+        (
+            "Type=monitors;Name=name;Value=prod|staging;Operator=SubString",
+            {"name": "prod dashboard"},
+            True,
+        ),
+        (
+            "Type=monitors;Name=name;Value=prod|staging;Operator=SubString",
+            {"name": "unrelated"},
+            False,
+        ),
+    ],
+)
+def test_process_filters_pipe_in_deprecated_operator_value(filter_str, resource, expected):
+    filters = process_filters([filter_str])
+    assert filters["monitors"][0].is_match(resource) == expected
