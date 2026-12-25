@@ -42,7 +42,6 @@ class SecurityMonitoringRules(BaseResource):
             "version",
             "options.anomalyDetectionOptions",
             "options.impossibleTravelOptions",
-            "cases.condition",
         ],
         non_nullable_attr=["queries.additionalFilters", "blocking", "metadata", "creator", "updater"],
         null_values={
@@ -116,7 +115,7 @@ class SecurityMonitoringRules(BaseResource):
                     preamble = "400 Bad Request - "
                     error_json_no_preamble = err.args[0][len(preamble) :]
                     error_obj = json.loads(error_json_no_preamble)
-                    errors = error_obj["errors"]
+                    errors = error_obj.get("errors", [])
                     for error_message in errors:
                         if error_message in self.errors_to_skip:
                             raise SkipResource(_id, self.resource_type, err.args[0])
