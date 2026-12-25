@@ -252,7 +252,11 @@ def _unwrap_exact_match_pattern(pattern: str) -> str:
     """
     if not (pattern.startswith("^") and pattern.endswith("$")):
         raise ValueError(f"Expected ExactMatch regex ^...$, got: {pattern!r}")
-    return _regex_literal_from_exact_match_body(pattern[1:-1])
+    body = pattern[1:-1]
+    # handle_deprecated_operator wraps the Value in (?:...) so ``|`` does not break anchors
+    if body.startswith("(?:") and body.endswith(")"):
+        body = body[3:-1]
+    return _regex_literal_from_exact_match_body(body)
 
 
 _ID_FILE_IMPORT_SUPPORTED_TYPES = frozenset({"monitors", "authn_mappings", "team_memberships", "dashboards"})
