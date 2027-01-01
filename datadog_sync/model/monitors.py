@@ -128,7 +128,7 @@ class Monitors(BaseResource):
 
     async def get_resources(self, client: CustomClient) -> List[Dict]:
         resp = await client.paginated_request(client.get)(
-            self.resource_config.base_path, pagination_config=self.pagination_config
+            self.resource_config.base_path, pagination_config=self.pagination_config, require_complete=True
         )
 
         return resp
