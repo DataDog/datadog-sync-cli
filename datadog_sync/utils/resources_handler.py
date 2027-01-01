@@ -924,10 +924,35 @@ class ResourcesHandler:
                 self.config.logger.warning(f"failed to dump_state before fatal exit: {e}")
             sys.exit(1)
 
+    def _restore_previous_source(self, resource_type: str, _id=None) -> None:
+        """Put back previous source entries that this import could not read."""
+        previous = getattr(self, "_previous_source_by_type", {}).get(resource_type)
+        if not previous:
+            return
+        source = getattr(self.config.state, "source", None)
+        if source is None:
+            return
+        if _id is None:
+            for key, value in previous.items():
+                source[resource_type].setdefault(key, value)
+            return
+        for key in (str(_id), _id):
+            if key in previous and key not in source[resource_type]:
+                source[resource_type][key] = previous[key]
+                return
+
     async def _import_get_resources_cb(self, resource_type: str, tmp_storage) -> None:
         self.config.logger.info("getting resources", resource_type=resource_type)
 
         r_class = self.config.resources[resource_type]
+        # Remember the previous source entries of this type. If the import cannot read a
+        # resource, or the whole list, the previous entry is put back so that a later
+        # sync --cleanup does not delete a destination resource that still exists in the source.
+        if not hasattr(self, "_previous_source_by_type"):
+            self._previous_source_by_type = {}
+        previous_source = getattr(self.config.state, "source", None)
+        if previous_source is not None:
+            self._previous_source_by_type[resource_type] = dict(previous_source[resource_type])
         # Use SourceStateWriter protocol method; works on both State and
         # ImportState (the latter has no .source accessor).
         self.config.state.clear_source_type(resource_type)
@@ -1016,12 +1041,14 @@ class ResourcesHandler:
             self.worker.counter.increment_failure()
             self._emit(resource_type, "", "import", "failure", reason="TimeoutError", failure_class="http_timeout")
             self.config.logger.error(f"TimeoutError while getting resources {resource_type}")
+            self._restore_previous_source(resource_type)
         except Exception as e:
             # Whole-type list failure (legacy path). Same reasoning as above.
             self.worker.counter.increment_failure()
             _reason, _fc = self._sanitize_reason(e)
             self._emit(resource_type, "", "import", "failure", reason=_reason, failure_class=_fc)
             self.config.logger.error(f"Error while getting resources {resource_type}: {str(e)}")
+            self._restore_previous_source(resource_type)
 
     async def _import_resource(self, q_item: List) -> None:
         resource_type, resource = q_item
@@ -1107,9 +1134,12 @@ class ResourcesHandler:
                     resource_type=resource_type,
                     _id=_id,
                 )
+                self._restore_previous_source(resource_type, _id)
             else:
                 # Attach exception detail at ERROR level (previously DEBUG-only,
                 # invisible at default verbosity).
+                if _fc != "http_4xx_404":
+                    self._restore_previous_source(resource_type, _id)
                 self.config.logger.error(
                     f"error while importing resource: {format_exc_for_log(e)}",
                     resource_type=resource_type,
